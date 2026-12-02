@@ -183,7 +183,10 @@ func run() error {
 			if alertSender == nil {
 				return
 			}
-			recs := engine.Analyze(store.Latest(), store.History)
+			// Per-workload thresholds are applied to alerting as well as the
+			// API, so a workload with a custom TTFT threshold does not produce
+			// alerts based on the global default.
+			recs := engine.Analyze(store.Latest(), store.History, cfg.WorkloadThresholdsFor)
 			alertSender.Notify(recs)
 		},
 	})
@@ -198,11 +201,13 @@ func run() error {
 	// ── HTTP ─────────────────────────────────────────────────────────────────
 	mux := http.NewServeMux()
 	srv, err := api.New(api.Options{
-		Store:     store,
-		Workloads: apiSource,
-		Engine:    engine,
-		Metrics:   reg,
-		Logger:    log,
+		Store:                store,
+		Workloads:            apiSource,
+		Engine:               engine,
+		Metrics:              reg,
+		Logger:               log,
+		ThresholdOverrides:   cfg.WorkloadThresholdsFor,
+		WorkloadOverrideDocs: buildOverrideDocs(cfg),
 		// Token comes from IFA_API_TOKEN (a Secret); never from the ConfigMap.
 		Token: cfg.APIAuth.Token,
 		Info: api.HealthInfo{
@@ -389,6 +394,26 @@ func enabledLabel(on bool) string {
 		return "enabled"
 	}
 	return "disabled"
+}
+
+// buildOverrideDocs constructs the per-workload threshold docs served from
+// /api/v1/rules. Each entry carries the fully-merged effective thresholds so
+// callers can see exactly what will be applied without understanding the merge.
+func buildOverrideDocs(cfg *config.Config) []api.WorkloadOverrideDoc {
+	ovs := cfg.Recommender.WorkloadOverrides
+	if len(ovs) == 0 {
+		return nil
+	}
+	docs := make([]api.WorkloadOverrideDoc, 0, len(ovs))
+	for _, ov := range ovs {
+		key := ov.Namespace + "/" + ov.Workload
+		docs = append(docs, api.WorkloadOverrideDoc{
+			Namespace:  ov.Namespace,
+			Workload:   ov.Workload,
+			Thresholds: cfg.WorkloadThresholdsFor(key),
+		})
+	}
+	return docs
 }
 
 func isFlagSet(name string) bool {

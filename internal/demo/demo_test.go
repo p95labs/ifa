@@ -76,7 +76,7 @@ func TestDemoScenariosProduceTheirIntendedDiagnosis(t *testing.T) {
 	th := recommender.DefaultThresholds()
 	th.SustainFor = sustainFor
 	engine := recommender.NewEngine(th)
-	recs := engine.Analyze(store.Latest(), store.History)
+	recs := engine.Analyze(store.Latest(), store.History, nil)
 
 	byWorkload := map[string]map[string]bool{}
 	for _, r := range recs {

@@ -218,7 +218,12 @@ type WindowFunc func(key string) []telemetry.Snapshot
 // order, so identical telemetry produces an identical response, and a
 // recommendation's ID does not change between two calls while the condition
 // holds.
-func (e *Engine) Analyze(latest []telemetry.Snapshot, window WindowFunc) []telemetry.Recommendation {
+//
+// thresholds is called once per workload to obtain the effective Thresholds for
+// that workload. Pass nil to use the global thresholds (e.Thresholds()) for
+// every workload. Per-workload overrides are merged with the global defaults
+// before the call, so callers never receive a partial set.
+func (e *Engine) Analyze(latest []telemetry.Snapshot, window WindowFunc, thresholds ThresholdFunc) []telemetry.Recommendation {
 	now := e.now()
 	out := make([]telemetry.Recommendation, 0, len(latest))
 
@@ -233,13 +238,17 @@ func (e *Engine) Analyze(latest []telemetry.Snapshot, window WindowFunc) []telem
 		if len(hist) == 0 {
 			hist = []telemetry.Snapshot{snap}
 		}
-		out = append(out, e.analyzeWorkload(snap, hist, now)...)
+		t := e.t
+		if thresholds != nil {
+			t = thresholds(snap.Key())
+		}
+		out = append(out, e.analyzeWorkload(snap, hist, now, t)...)
 	}
 	return out
 }
 
-func (e *Engine) analyzeWorkload(snap telemetry.Snapshot, hist []telemetry.Snapshot, now time.Time) []telemetry.Recommendation {
-	ev := &Eval{Latest: snap, Window: hist, T: e.t, Now: now}
+func (e *Engine) analyzeWorkload(snap telemetry.Snapshot, hist []telemetry.Snapshot, now time.Time, t Thresholds) []telemetry.Recommendation {
+	ev := &Eval{Latest: snap, Window: hist, T: t, Now: now}
 
 	fired := make(map[Code]telemetry.Recommendation)
 	superseded := make(map[Code]bool)

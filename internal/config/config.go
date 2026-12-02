@@ -179,9 +179,51 @@ type AlertingConfig struct {
 	QueueSize int `yaml:"queue_size"`
 }
 
-// RecommenderConfig holds rule thresholds.
+// RecommenderConfig holds rule thresholds and optional per-workload overrides.
 type RecommenderConfig struct {
-	Thresholds ThresholdConfig `yaml:"thresholds"`
+	Thresholds        ThresholdConfig    `yaml:"thresholds"`
+	WorkloadOverrides []WorkloadOverride `yaml:"workload_overrides"`
+}
+
+// WorkloadOverride applies partial threshold overrides to one namespace/workload
+// pair. Only the fields that are explicitly set override the global defaults;
+// omitted fields inherit from recommender.thresholds.
+//
+// Example:
+//
+//	workload_overrides:
+//	  - namespace: inference
+//	    workload: batch-summarizer
+//	    thresholds:
+//	      ttft_p95_ms: 10000        # batch tolerates 10 s TTFT
+//	      tokens_per_second_low: 50 # lower throughput expected
+type WorkloadOverride struct {
+	Namespace  string                  `yaml:"namespace"`
+	Workload   string                  `yaml:"workload"`
+	Thresholds WorkloadThresholdConfig `yaml:"thresholds"`
+}
+
+// WorkloadThresholdConfig mirrors recommender.WorkloadThresholds in YAML form.
+// Every field is a pointer: a field left out of the YAML stays nil and falls
+// through to the global thresholds. This is what makes partial overrides work
+// — you write only the fields you want to change.
+type WorkloadThresholdConfig struct {
+	SustainFor           *Duration `yaml:"sustain_for"`
+	StaleAfter           *Duration `yaml:"stale_after"`
+	QueueWaitingRequests *float64  `yaml:"queue_waiting_requests"`
+	GPUUtilHighPct       *float64  `yaml:"gpu_util_high_pct"`
+	GPUUtilLowPct        *float64  `yaml:"gpu_util_low_pct"`
+	GPUMemoryHighPct     *float64  `yaml:"gpu_memory_high_pct"`
+	KVCacheHighPct       *float64  `yaml:"kv_cache_high_pct"`
+	PreemptionsPerSec    *float64  `yaml:"preemptions_per_sec"`
+	TTFTP95Ms            *float64  `yaml:"ttft_p95_ms"`
+	E2EP95Ms             *float64  `yaml:"e2e_p95_ms"`
+	QueueShareOfTTFTPct  *float64  `yaml:"queue_share_of_ttft_pct"`
+	TailRatioP99P95      *float64  `yaml:"tail_ratio_p99_p95"`
+	TokensPerSecondLow   *float64  `yaml:"tokens_per_second_low"`
+	PrefixCacheHitLowPct *float64  `yaml:"prefix_cache_hit_low_pct"`
+	ErrorRatePct         *float64  `yaml:"error_rate_pct"`
+	AbortRatePct         *float64  `yaml:"abort_rate_pct"`
 }
 
 // ThresholdConfig mirrors recommender.Thresholds in YAML form.
@@ -423,6 +465,28 @@ func (c *Config) Validate() error {
 	if err := c.validateAPIAuth(); err != nil {
 		return err
 	}
+	if err := c.validateWorkloadOverrides(thresholds); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validateWorkloadOverrides(global recommender.Thresholds) error {
+	seen := make(map[string]bool, len(c.Recommender.WorkloadOverrides))
+	for i, ov := range c.Recommender.WorkloadOverrides {
+		if ov.Workload == "" {
+			return fmt.Errorf("config: recommender.workload_overrides[%d].workload is required", i)
+		}
+		key := ov.Namespace + "/" + ov.Workload
+		if seen[key] {
+			return fmt.Errorf("config: duplicate workload_overrides entry for %q", key)
+		}
+		seen[key] = true
+		merged := c.convertWorkloadOverride(ov.Thresholds).Merge(global)
+		if err := merged.Validate(); err != nil {
+			return fmt.Errorf("config: recommender.workload_overrides[%d] (%s): %w", i, key, err)
+		}
+	}
 	return nil
 }
 
@@ -514,6 +578,53 @@ func (c *Config) Thresholds() recommender.Thresholds {
 	}
 }
 
+// WorkloadThresholdsFor returns the effective Thresholds for a workload identified
+// by its key (namespace/workload). It matches the first workload_overrides entry
+// whose namespace and workload match, merges its fields onto the global defaults,
+// and returns the result. If no override matches, it returns the global thresholds.
+//
+// This method is safe for concurrent use: Config is immutable after Load returns.
+func (c *Config) WorkloadThresholdsFor(key string) recommender.Thresholds {
+	base := c.Thresholds()
+	for _, ov := range c.Recommender.WorkloadOverrides {
+		ovKey := ov.Namespace + "/" + ov.Workload
+		if ovKey == key {
+			return c.convertWorkloadOverride(ov.Thresholds).Merge(base)
+		}
+	}
+	return base
+}
+
+// convertWorkloadOverride translates the YAML-decoded WorkloadThresholdConfig
+// (which uses config.Duration pointers) into the recommender's WorkloadThresholds
+// (which uses time.Duration pointers).
+func (c *Config) convertWorkloadOverride(wt WorkloadThresholdConfig) recommender.WorkloadThresholds {
+	var w recommender.WorkloadThresholds
+	if wt.SustainFor != nil {
+		d := wt.SustainFor.D()
+		w.SustainFor = &d
+	}
+	if wt.StaleAfter != nil {
+		d := wt.StaleAfter.D()
+		w.StaleAfter = &d
+	}
+	w.QueueWaitingRequests = wt.QueueWaitingRequests
+	w.GPUUtilHighPct = wt.GPUUtilHighPct
+	w.GPUUtilLowPct = wt.GPUUtilLowPct
+	w.GPUMemoryHighPct = wt.GPUMemoryHighPct
+	w.KVCacheHighPct = wt.KVCacheHighPct
+	w.PreemptionsPerSec = wt.PreemptionsPerSec
+	w.TTFTP95Ms = wt.TTFTP95Ms
+	w.E2EP95Ms = wt.E2EP95Ms
+	w.QueueShareOfTTFTPct = wt.QueueShareOfTTFTPct
+	w.TailRatioP99P95 = wt.TailRatioP99P95
+	w.TokensPerSecondLow = wt.TokensPerSecondLow
+	w.PrefixCacheHitLowPct = wt.PrefixCacheHitLowPct
+	w.ErrorRatePct = wt.ErrorRatePct
+	w.AbortRatePct = wt.AbortRatePct
+	return w
+}
+
 // Targets converts the configured targets into collector targets.
 func (c *Config) Targets() ([]collector.Target, error) {
 	out := make([]collector.Target, 0, len(c.Collector.Targets))
@@ -565,6 +676,9 @@ func (c *Config) String() string {
 	b.WriteString(" api_auth=" + strconv.FormatBool(c.APIAuth.Enabled))
 	// Never log the token, even partially. A startup log that ends up in a
 	// shared store is exactly where a credential leak typically originates.
+	if n := len(c.Recommender.WorkloadOverrides); n > 0 {
+		b.WriteString(" workload_threshold_overrides=" + strconv.Itoa(n))
+	}
 	return b.String()
 }
 

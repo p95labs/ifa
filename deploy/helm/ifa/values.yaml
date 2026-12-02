@@ -247,3 +247,14 @@ config:
       prefix_cache_hit_low_pct: 10
       error_rate_pct: 2
       abort_rate_pct: 5
+    # Optional per-workload threshold overrides. Each entry overrides only the
+    # listed fields for the given namespace/workload pair; all other thresholds
+    # fall through to the global values above.
+    # Example:
+    #   workload_overrides:
+    #     - namespace: inference
+    #       workload: batch-summarizer
+    #       thresholds:
+    #         ttft_p95_ms: 10000
+    #         tokens_per_second_low: 50
+    workload_overrides: []

@@ -561,3 +561,180 @@ func TestAuth_WriteMethodsStillReturn405WhenAuthenticated(t *testing.T) {
 		t.Errorf("POST with valid token = %d, want 405", rec.Code)
 	}
 }
+
+// ── Per-workload threshold overrides ────────────────────────────────────────
+
+func testServerWithOverrides(t *testing.T, store TelemetrySource, overrideDocs []WorkloadOverrideDoc, overrideFn recommender.ThresholdFunc) (*Server, *http.ServeMux) {
+	t.Helper()
+	mux := http.NewServeMux()
+	srv, err := New(Options{
+		Store:                store,
+		Engine:               recommender.NewEngine(recommender.DefaultThresholds()),
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Info:                 HealthInfo{Version: "test", CollectorMode: "demo"},
+		ThresholdOverrides:   overrideFn,
+		WorkloadOverrideDocs: overrideDocs,
+	}, mux)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return srv, mux
+}
+
+func TestRulesEndpoint_ReturnsEmptyOverridesWhenNoneConfigured(t *testing.T) {
+	_, mux := testServer(t, stubStore{}, nil, nil)
+	res := do(t, mux, http.MethodGet, "/api/v1/rules")
+	if res.Code != http.StatusOK {
+		t.Fatalf("/api/v1/rules = %d", res.Code)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	overridesRaw, ok := body["workload_overrides"]
+	if !ok {
+		t.Fatal("/api/v1/rules response missing workload_overrides field")
+	}
+	var overrides []any
+	if err := json.Unmarshal(overridesRaw, &overrides); err != nil {
+		t.Fatal(err)
+	}
+	if len(overrides) != 0 {
+		t.Errorf("expected empty workload_overrides, got %d entries", len(overrides))
+	}
+}
+
+func TestRulesEndpoint_ExposesWorkloadOverrideDocs(t *testing.T) {
+	docs := []WorkloadOverrideDoc{
+		{
+			Namespace:  "inference",
+			Workload:   "batch",
+			Thresholds: recommender.DefaultThresholds(),
+		},
+	}
+	// Raise TTFT in the doc to prove the per-workload value is serialized.
+	docs[0].Thresholds.TTFTP95Ms = 9999
+
+	_, mux := testServerWithOverrides(t, stubStore{}, docs, nil)
+	res := do(t, mux, http.MethodGet, "/api/v1/rules")
+	if res.Code != http.StatusOK {
+		t.Fatalf("/api/v1/rules = %d", res.Code)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	// Decode as generic maps because Thresholds.MarshalJSON emits snake_case
+	// keys but Thresholds has no UnmarshalJSON; a round-trip through the struct
+	// would lose all values. Inspect the raw JSON for the expected fields.
+	var overrides []map[string]json.RawMessage
+	if err := json.Unmarshal(body["workload_overrides"], &overrides); err != nil {
+		t.Fatal(err)
+	}
+	if len(overrides) != 1 {
+		t.Fatalf("expected 1 override, got %d", len(overrides))
+	}
+	var ns, wl string
+	if err := json.Unmarshal(overrides[0]["namespace"], &ns); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(overrides[0]["workload"], &wl); err != nil {
+		t.Fatal(err)
+	}
+	if ns != "inference" || wl != "batch" {
+		t.Errorf("override identity = %s/%s, want inference/batch", ns, wl)
+	}
+	// Verify the per-workload TTFT value appears in the serialised thresholds.
+	var th map[string]json.RawMessage
+	if err := json.Unmarshal(overrides[0]["thresholds"], &th); err != nil {
+		t.Fatal(err)
+	}
+	var ttft float64
+	if err := json.Unmarshal(th["ttft_p95_ms"], &ttft); err != nil {
+		t.Fatalf("ttft_p95_ms not found in threshold doc: %v", err)
+	}
+	if ttft != 9999 {
+		t.Errorf("override ttft_p95_ms = %.0f, want 9999", ttft)
+	}
+}
+
+func TestRecommendations_PerWorkloadThresholdApplied(t *testing.T) {
+	// A snapshot with TTFT p95 = 800 ms. With the global threshold (1000 ms)
+	// no TTFT finding fires. With a stricter per-workload override (500 ms) a
+	// TTFT finding must appear.
+	snap := telemetry.Snapshot{
+		Timestamp:      time.Now().UTC(),
+		Namespace:      "inference",
+		WorkloadName:   "chat",
+		Runtime:        telemetry.RuntimeVLLM,
+		TTFTP95Ms:      telemetry.Observed(800),
+		QueueTimeP95Ms: telemetry.Observed(50),
+	}
+	store := stubStore{
+		snaps: []telemetry.Snapshot{snap},
+		history: map[string][]telemetry.Snapshot{
+			"inference/chat": buildWindow(snap, 13),
+		},
+	}
+
+	// Without override: no TTFT finding.
+	_, muxGlobal := testServer(t, store, nil, nil)
+	resGlobal := do(t, muxGlobal, http.MethodGet, "/api/v1/recommendations")
+	if resGlobal.Code != http.StatusOK {
+		t.Fatalf("recommendations = %d", resGlobal.Code)
+	}
+	var envGlobal struct {
+		Items []struct {
+			Code string `json:"code"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(resGlobal.Body.Bytes(), &envGlobal); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range envGlobal.Items {
+		if r.Code == "IFA-LAT-001" || r.Code == "IFA-LAT-002" {
+			t.Errorf("global thresholds: unexpected TTFT finding %s for 800 ms latency", r.Code)
+		}
+	}
+
+	// With per-workload override lowering TTFT to 500 ms: TTFT finding fires.
+	overrideFn := func(key string) recommender.Thresholds {
+		th := recommender.DefaultThresholds()
+		th.TTFTP95Ms = 500
+		return th
+	}
+	_, muxOverride := testServerWithOverrides(t, store, nil, overrideFn)
+	resOverride := do(t, muxOverride, http.MethodGet, "/api/v1/recommendations")
+	if resOverride.Code != http.StatusOK {
+		t.Fatalf("recommendations with override = %d", resOverride.Code)
+	}
+	var envOverride struct {
+		Items []struct {
+			Code string `json:"code"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(resOverride.Body.Bytes(), &envOverride); err != nil {
+		t.Fatal(err)
+	}
+	foundTTFT := false
+	for _, r := range envOverride.Items {
+		if r.Code == "IFA-LAT-001" || r.Code == "IFA-LAT-002" {
+			foundTTFT = true
+		}
+	}
+	if !foundTTFT {
+		t.Error("per-workload override (TTFT 500 ms): expected a TTFT finding, got none")
+	}
+}
+
+// buildWindow creates a window of n snapshots ending at the given snapshot's
+// timestamp, spaced 5 s apart, with the same TTFT and QueueTime values.
+func buildWindow(snap telemetry.Snapshot, n int) []telemetry.Snapshot {
+	out := make([]telemetry.Snapshot, n)
+	for i := range out {
+		s := snap
+		s.Timestamp = snap.Timestamp.Add(time.Duration(i-n+1) * 5 * time.Second)
+		out[i] = s
+	}
+	return out
+}
