@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -291,6 +292,83 @@ func gpuRequest(containers []corev1.Container) string {
 		}
 	}
 	return ""
+}
+
+// GPUDeviceUUIDs implements collector.GPUDeviceLookup.
+//
+// It returns the GPU UUIDs explicitly allocated to pods of the named deployment
+// when those UUIDs are recorded in pod annotations. IFA checks the following
+// annotation key, which some NVIDIA device plugin configurations set:
+//
+//	nvidia.com/gpu.uuids — a comma-separated list of GPU UUIDs assigned to the pod
+//
+// Most clusters do not annotate pods this way. The standard NVIDIA device
+// plugin assigns GPUs by injecting the NVIDIA_VISIBLE_DEVICES environment
+// variable into the container at runtime; that value is NOT visible through
+// the Kubernetes API server and cannot be read here. When the annotation is
+// absent, ok is false and the caller falls back to node-level aggregation with
+// ScopeNodeObservation.
+//
+// Future support for Dynamic Resource Allocation (DRA, Kubernetes 1.26+)
+// ResourceClaims would allow UUID mapping without annotations. That requires
+// an additional ClusterRole grant for resourceclaims and is documented in
+// deploy/helm/ifa/README.md.
+func (w *Watcher) GPUDeviceUUIDs(namespace, name string) (uuids []string, ok bool) {
+	d, err := w.deployments.Deployments(namespace).Get(name)
+	if err != nil {
+		return nil, false
+	}
+	if d.Spec.Selector == nil {
+		return nil, false
+	}
+	sel, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil {
+		return nil, false
+	}
+	pods, err := w.pods.Pods(namespace).List(sel)
+	if err != nil || len(pods) == 0 {
+		return nil, false
+	}
+
+	seen := map[string]bool{}
+	for _, p := range pods {
+		raw := p.Annotations[AnnotationGPUUUIDs]
+		if raw == "" {
+			continue
+		}
+		for _, u := range splitComma(raw) {
+			if u != "" && !seen[u] {
+				uuids = append(uuids, u)
+				seen[u] = true
+			}
+		}
+	}
+	if len(uuids) == 0 {
+		return nil, false
+	}
+	return uuids, true
+}
+
+// AnnotationGPUUUIDs is the pod annotation key IFA reads to discover GPU UUID
+// assignments. It is not set by the standard NVIDIA device plugin. Operators
+// who need per-workload GPU attribution can populate it via a mutating webhook
+// or by patching pods after the device plugin assigns GPUs.
+//
+// Value format: a comma-separated list of NVIDIA GPU UUIDs, e.g.:
+//
+//	nvidia.com/gpu.uuids: "GPU-aaaa...,GPU-bbbb..."
+const AnnotationGPUUUIDs = "nvidia.com/gpu.uuids"
+
+// splitComma splits s on commas, trimming spaces around each element.
+func splitComma(s string) []string {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // compile-time assertion that the HPA lister import is used for the v2 API.

@@ -215,6 +215,55 @@ DCGM_FI_DEV_FB_FREE{gpu="1",UUID="B"} 2000
 	if !snap.GPUMemoryUsedPct.OK || snap.GPUMemoryUsedPct.Value != 97.5 {
 		t.Errorf("GPU memory = %v, want 97.5", snap.GPUMemoryUsedPct)
 	}
+	// Without a GPUDeviceLookup the scope is node-level observation.
+	if snap.GPUAttributionScope != telemetry.ScopeNodeObservation {
+		t.Errorf("GPUAttributionScope = %q, want node_observation (no UUID mapping configured)",
+			snap.GPUAttributionScope)
+	}
+}
+
+// TestDCGMSuppliesGPUMetricsWithUUIDMapping verifies that when a GPUDeviceLookup
+// is configured and matches devices, only the assigned device's metrics are
+// reported and the scope is ScopeExclusiveDevice.
+func TestDCGMSuppliesGPUMetricsWithUUIDMapping(t *testing.T) {
+	metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, vllmPayload(2, 0.5, 1000, 5000, 200))
+	}))
+	defer metricsSrv.Close()
+
+	// Two GPUs: device A (12%) and device B (97%). Workload owns A only.
+	dcgmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="A"} 12
+DCGM_FI_DEV_FB_USED{gpu="0",UUID="A"} 10000
+DCGM_FI_DEV_FB_FREE{gpu="0",UUID="A"} 70000
+DCGM_FI_DEV_GPU_UTIL{gpu="1",UUID="B"} 97
+DCGM_FI_DEV_FB_USED{gpu="1",UUID="B"} 78000
+DCGM_FI_DEV_FB_FREE{gpu="1",UUID="B"} 2000
+`)
+	}))
+	defer dcgmSrv.Close()
+
+	opts := testOptions()
+	opts.GPUDevices = newStubGPUDevices(map[string][]string{
+		"/llm": {"A"},
+	})
+
+	c := newTestCollector(t, []Target{{
+		WorkloadName: "llm", Runtime: telemetry.RuntimeVLLM, ModelName: "m",
+		MetricsURL: metricsSrv.URL, DCGMURL: dcgmSrv.URL,
+	}}, telemetry.NewStore(), opts)
+
+	snap, err := c.Scrape(context.Background(), c.Targets()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.GPUAttributionScope != telemetry.ScopeExclusiveDevice {
+		t.Errorf("GPUAttributionScope = %q, want exclusive_device", snap.GPUAttributionScope)
+	}
+	// Workload owns UUID "A" (12%), not UUID "B" (97%).
+	if !snap.GPUUtilizationPct.OK || snap.GPUUtilizationPct.Value != 12 {
+		t.Errorf("GPU utilisation = %v, want 12 (only device A, not the busier device B)", snap.GPUUtilizationPct)
+	}
 }
 
 // A DCGM endpoint that is down must not take the whole scrape with it: the

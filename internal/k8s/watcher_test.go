@@ -283,3 +283,133 @@ func TestLoggerIsRequired(t *testing.T) {
 		t.Error("a watcher without a logger was accepted")
 	}
 }
+
+// podWithGPUUUIDs creates a pod spec with the nvidia.com/gpu.uuids annotation.
+func podWithGPUUUIDs(ns, name, app, uuids string) *corev1.Pod {
+	annotations := map[string]string{}
+	if uuids != "" {
+		annotations[AnnotationGPUUUIDs] = uuids
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ns,
+			Labels:      map[string]string{"app": app},
+			Annotations: annotations,
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "server"}},
+		},
+	}
+}
+
+// TestGPUDeviceUUIDsFromAnnotation verifies that GPU UUIDs are read from the
+// nvidia.com/gpu.uuids pod annotation and returned for the correct deployment.
+func TestGPUDeviceUUIDsFromAnnotation(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod-a", "llm",
+			"GPU-aaaa-1111,GPU-aaaa-2222"),
+	)
+
+	uuids, ok := w.GPUDeviceUUIDs("inference", "llm")
+	if !ok {
+		t.Fatal("GPUDeviceUUIDs returned ok=false; UUIDs should be found from annotation")
+	}
+	if len(uuids) != 2 {
+		t.Fatalf("got %d UUIDs, want 2", len(uuids))
+	}
+	want := map[string]bool{"GPU-aaaa-1111": true, "GPU-aaaa-2222": true}
+	for _, u := range uuids {
+		if !want[u] {
+			t.Errorf("unexpected UUID %q", u)
+		}
+	}
+}
+
+// TestGPUDeviceUUIDsMultiPodDeduplication verifies that UUIDs from multiple
+// pods of the same deployment are deduplicated.
+func TestGPUDeviceUUIDsMultiPodDeduplication(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 2, 2, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod-a", "llm", "GPU-aaaa"),
+		podWithGPUUUIDs("inference", "llm-pod-b", "llm", "GPU-bbbb"),
+	)
+
+	uuids, ok := w.GPUDeviceUUIDs("inference", "llm")
+	if !ok {
+		t.Fatal("GPUDeviceUUIDs returned ok=false")
+	}
+	if len(uuids) != 2 {
+		t.Fatalf("got %d UUIDs, want 2 (one per pod)", len(uuids))
+	}
+}
+
+// TestGPUDeviceUUIDsDuplicateAnnotationDeduplication verifies that the same
+// UUID appearing in multiple pods is counted only once.
+func TestGPUDeviceUUIDsDuplicateAnnotationDeduplication(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 2, 2, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod-a", "llm", "GPU-shared"),
+		podWithGPUUUIDs("inference", "llm-pod-b", "llm", "GPU-shared"),
+	)
+
+	uuids, ok := w.GPUDeviceUUIDs("inference", "llm")
+	if !ok {
+		t.Fatal("GPUDeviceUUIDs returned ok=false")
+	}
+	if len(uuids) != 1 {
+		t.Errorf("got %d UUIDs, want 1 (deduplicated)", len(uuids))
+	}
+}
+
+// TestGPUDeviceUUIDsNoAnnotation returns ok=false when pods have no annotation.
+func TestGPUDeviceUUIDsNoAnnotation(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 1, 1, nil, nil),
+		pod("inference", "llm-pod-a", "llm", 0), // no GPU UUID annotation
+	)
+
+	_, ok := w.GPUDeviceUUIDs("inference", "llm")
+	if ok {
+		t.Error("GPUDeviceUUIDs should return ok=false when no annotation is present")
+	}
+}
+
+// TestGPUDeviceUUIDsUnknownDeployment returns ok=false for unknown deployments.
+func TestGPUDeviceUUIDsUnknownDeployment(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod-a", "llm", "GPU-aaaa"),
+	)
+
+	_, ok := w.GPUDeviceUUIDs("inference", "does-not-exist")
+	if ok {
+		t.Error("GPUDeviceUUIDs should return ok=false for unknown deployment")
+	}
+}
+
+// TestGPUDeviceUUIDsNamespaceIsolation verifies that UUIDs from one namespace
+// are not returned for a same-named deployment in another namespace.
+func TestGPUDeviceUUIDsNamespaceIsolation(t *testing.T) {
+	w := startWatcher(t, Options{},
+		deployment("ns-a", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("ns-a", "llm-pod-a", "llm", "GPU-aaaa"),
+		deployment("ns-b", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("ns-b", "llm-pod-b", "llm", "GPU-bbbb"),
+	)
+
+	uuidsA, okA := w.GPUDeviceUUIDs("ns-a", "llm")
+	uuidsB, okB := w.GPUDeviceUUIDs("ns-b", "llm")
+
+	if !okA || len(uuidsA) != 1 || uuidsA[0] != "GPU-aaaa" {
+		t.Errorf("ns-a/llm UUIDs = %v (ok=%v), want [GPU-aaaa]", uuidsA, okA)
+	}
+	if !okB || len(uuidsB) != 1 || uuidsB[0] != "GPU-bbbb" {
+		t.Errorf("ns-b/llm UUIDs = %v (ok=%v), want [GPU-bbbb]", uuidsB, okB)
+	}
+	for _, u := range uuidsA {
+		if u == "GPU-bbbb" {
+			t.Error("ns-b GPU UUID leaked into ns-a results")
+		}
+	}
+}

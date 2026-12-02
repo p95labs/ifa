@@ -123,6 +123,19 @@ type WorkloadLookup interface {
 	Replicas(namespace, name string) (desired, ready, max int32, ok bool)
 }
 
+// GPUDeviceLookup supplies GPU device UUIDs exclusively assigned to pods of a
+// workload. The Kubernetes watcher may implement it; it is an interface so the
+// collector does not depend on client-go and can be tested without it.
+//
+// GPUDeviceUUIDs returns nil, false when the mapping is unknown — either
+// because the watcher has not discovered the workload, the device plugin did
+// not set allocation annotations, or the cluster uses a mechanism IFA cannot
+// read without node-local access. The collector falls back to node-level
+// aggregation with ScopeNodeObservation in that case.
+type GPUDeviceLookup interface {
+	GPUDeviceUUIDs(namespace, deploymentName string) (uuids []string, ok bool)
+}
+
 // Options configures a Collector.
 type Options struct {
 	Interval time.Duration
@@ -141,6 +154,7 @@ type Options struct {
 	Logger      *slog.Logger
 	Metrics     *metrics.Registry
 	Workloads   WorkloadLookup
+	GPUDevices  GPUDeviceLookup
 	// OnFirstCycle is called once, after the first scrape cycle completes.
 	// The API uses it to flip readiness: before that point the store is empty,
 	// and serving an empty fleet as if it were the whole fleet is misleading.
@@ -442,30 +456,86 @@ func (c *Collector) applyRates(snap *telemetry.Snapshot, t Target, counters map[
 
 // applyGPU overlays real device metrics from DCGM Exporter when configured.
 //
-// Aggregation takes the maximum across devices: a single saturated GPU in a
-// multi-GPU pod is the thing worth surfacing, and averaging would hide it.
+// Attribution policy (in priority order):
+//
+//  1. If a GPUDeviceLookup supplies UUIDs for the workload, only metrics from
+//     those devices are aggregated (ScopeExclusiveDevice). This is the most
+//     accurate measurement: it reflects exactly the GPUs the workload owns.
+//
+//  2. If no UUID mapping is available, all devices in the payload are
+//     aggregated (ScopeNodeObservation). On a dedicated-GPU node this is
+//     correct. On a shared node it may include activity from other workloads;
+//     the scope field makes that visible to API consumers.
+//
+//  3. If the UUID mapping returns UUIDs but none match the payload, attribution
+//     is ambiguous (ScopeAmbiguous) and GPU metrics are withheld — it is
+//     better to report nothing than to report unrelated device activity.
+//
+// Aggregation always takes the maximum across selected devices: a single
+// saturated GPU in a multi-GPU pod is the thing worth surfacing, and
+// averaging would hide it.
 func (c *Collector) applyGPU(ctx context.Context, snap *telemetry.Snapshot, t Target) {
 	if t.DCGMURL == "" {
+		snap.GPUAttributionScope = telemetry.ScopeUnavailable
 		return
 	}
 	body, err := c.fetch(ctx, t.DCGMURL)
 	if err != nil {
+		snap.GPUAttributionScope = telemetry.ScopeUnavailable
 		c.warnOnce("dcgm:"+t.Key(), "DCGM scrape failed; GPU metrics will not be measured",
 			"workload", t.Key(), "url", t.DCGMURL, "err", err)
 		return
 	}
 	gpus, err := dcgm.Parse(string(body))
-	if err != nil || len(gpus) == 0 {
+	if err != nil {
+		snap.GPUAttributionScope = telemetry.ScopeAmbiguous
+		c.warnOnce("dcgm:"+t.Key(), "DCGM payload could not be parsed; GPU metrics will not be measured",
+			"workload", t.Key(), "url", t.DCGMURL, "err", err)
+		return
+	}
+	if len(gpus) == 0 {
+		snap.GPUAttributionScope = telemetry.ScopeUnavailable
 		c.warnOnce("dcgm:"+t.Key(), "DCGM payload contained no recognised GPU metrics; "+
 			"GPU rules will not run for this workload",
-			"workload", t.Key(), "url", t.DCGMURL, "err", err)
+			"workload", t.Key(), "url", t.DCGMURL)
 		return
 	}
 	c.clearWarn("dcgm:"+t.Key(), "DCGM metrics recovered", "workload", t.Key())
 
+	// Determine which devices to aggregate and what attribution scope applies.
+	devices := gpus
+	scope := telemetry.ScopeNodeObservation
+
+	if c.opts.GPUDevices != nil {
+		name := t.Deployment
+		if name == "" {
+			name = t.WorkloadName
+		}
+		if uuids, ok := c.opts.GPUDevices.GPUDeviceUUIDs(t.Namespace, name); ok && len(uuids) > 0 {
+			filtered := dcgm.FilterByUUIDs(gpus, uuids)
+			if len(filtered) == 0 {
+				// UUID mapping returned device UUIDs, but none of them appear
+				// in the DCGM payload. This is ambiguous: either the mapping
+				// is stale (pod was rescheduled) or the DCGM endpoint is for
+				// a different node. Withhold GPU metrics rather than report
+				// unrelated device activity.
+				snap.GPUAttributionScope = telemetry.ScopeAmbiguous
+				c.warnOnce("dcgm:ambiguous:"+t.Key(),
+					"GPU UUID mapping returned devices not found in DCGM payload; "+
+						"GPU attribution is ambiguous and metrics will not be reported",
+					"workload", t.Key(), "uuids", uuids)
+				return
+			}
+			devices = filtered
+			scope = telemetry.ScopeExclusiveDevice
+			c.clearWarn("dcgm:ambiguous:"+t.Key(), "GPU UUID mapping recovered", "workload", t.Key())
+		}
+	}
+
+	// Aggregate metrics across the selected devices.
 	var maxUtil, maxMem float64
 	var haveUtil, haveMem bool
-	for _, g := range gpus {
+	for _, g := range devices {
 		if g.UtilizationPct.OK && (!haveUtil || g.UtilizationPct.Value > maxUtil) {
 			maxUtil, haveUtil = g.UtilizationPct.Value, true
 		}
@@ -475,6 +545,7 @@ func (c *Collector) applyGPU(ctx context.Context, snap *telemetry.Snapshot, t Ta
 	}
 	snap.GPUUtilizationPct = telemetry.ObservedIf(maxUtil, haveUtil)
 	snap.GPUMemoryUsedPct = telemetry.ObservedIf(maxMem, haveMem)
+	snap.GPUAttributionScope = scope
 }
 
 // applyWorkloadContext joins Kubernetes replica counts onto the snapshot. The

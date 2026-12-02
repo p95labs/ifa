@@ -41,6 +41,177 @@ func TestParseOrdersDevicesByIndex(t *testing.T) {
 	}
 }
 
+func TestParseRetainsUUIDAndHostname(t *testing.T) {
+	devices, err := Parse(twoGPUs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devices[0].UUID != "GPU-a" {
+		t.Errorf("device 0 UUID = %q, want GPU-a", devices[0].UUID)
+	}
+	if devices[1].UUID != "GPU-b" {
+		t.Errorf("device 1 UUID = %q, want GPU-b", devices[1].UUID)
+	}
+	if devices[0].Hostname != "node-1" {
+		t.Errorf("device 0 Hostname = %q, want node-1", devices[0].Hostname)
+	}
+	if devices[1].Hostname != "node-1" {
+		t.Errorf("device 1 Hostname = %q, want node-1", devices[1].Hostname)
+	}
+}
+
+// A payload where the UUID label is absent should still parse correctly.
+func TestParseWithoutUUID(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0"} 42
+DCGM_FI_DEV_GPU_UTIL{gpu="1"} 7
+`
+	devices, err := Parse(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 2 {
+		t.Fatalf("got %d devices, want 2", len(devices))
+	}
+	if devices[0].UUID != "" || devices[1].UUID != "" {
+		t.Errorf("UUID should be empty when not present in payload")
+	}
+}
+
+// FilterByUUIDs must return only the requested devices, matched by UUID.
+func TestFilterByUUIDs(t *testing.T) {
+	devices, err := Parse(twoGPUs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Filter to only GPU-a (index 0, 94% util).
+	got := FilterByUUIDs(devices, []string{"GPU-a"})
+	if len(got) != 1 {
+		t.Fatalf("got %d devices, want 1", len(got))
+	}
+	if got[0].UUID != "GPU-a" || got[0].UtilizationPct.Value != 94 {
+		t.Errorf("unexpected device: %+v", got[0])
+	}
+
+	// Filter to only GPU-b (index 1, 3% util).
+	got = FilterByUUIDs(devices, []string{"GPU-b"})
+	if len(got) != 1 || got[0].UUID != "GPU-b" {
+		t.Errorf("UUID filter returned wrong device: %+v", got)
+	}
+
+	// Both UUIDs returns both devices.
+	got = FilterByUUIDs(devices, []string{"GPU-a", "GPU-b"})
+	if len(got) != 2 {
+		t.Errorf("both UUIDs should return 2 devices, got %d", len(got))
+	}
+
+	// A UUID not present in the payload returns nothing.
+	got = FilterByUUIDs(devices, []string{"GPU-nonexistent"})
+	if len(got) != 0 {
+		t.Errorf("unknown UUID should return no devices, got %d", len(got))
+	}
+
+	// A device without a UUID is never included in UUID-filtered results.
+	noUUID := []Device{{Index: 0, UUID: "", UtilizationPct: devices[0].UtilizationPct}}
+	got = FilterByUUIDs(noUUID, []string{"GPU-a"})
+	if len(got) != 0 {
+		t.Errorf("device without UUID should not match any UUID filter, got %d", len(got))
+	}
+}
+
+// Two series with the same gpu index but different UUIDs indicate a multi-node
+// or misconfigured payload. Parse must reject the conflicting entry.
+func TestConflictingUUIDsForSameIndexAreRejected(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-aaa"} 90
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-bbb"} 50
+DCGM_FI_DEV_GPU_UTIL{gpu="1",UUID="GPU-ccc"} 30
+`
+	devices, err := Parse(payload)
+	// gpu=0 has two conflicting UUIDs — it should be dropped.
+	// gpu=1 is clean — it should be retained.
+	if err != nil {
+		// Error is acceptable if ALL devices are ambiguous.
+		return
+	}
+	for _, d := range devices {
+		if d.Index == 0 {
+			t.Errorf("device with conflicting UUID should not appear in results, got: %+v", d)
+		}
+	}
+	if len(devices) == 0 {
+		t.Error("device 1 (clean, no conflict) should still be returned")
+	}
+}
+
+// Duplicate series for the same (index, UUID) pair should be handled by
+// taking the max (existing behavior via mf.Max), not by error.
+func TestDuplicateSeriesSameUUIDAreMerged(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-x"} 60
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-x"} 80
+`
+	devices, err := Parse(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(devices))
+	}
+	if devices[0].UtilizationPct.Value != 80 {
+		t.Errorf("duplicate same-UUID series: util = %v, want 80 (max)", devices[0].UtilizationPct.Value)
+	}
+}
+
+// All-conflicting payloads return an error (not a nil slice with no error).
+func TestAllConflictingIndexesReturnsError(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-aaa"} 90
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-bbb"} 50
+`
+	_, err := Parse(payload)
+	if err == nil {
+		t.Error("a payload where every index has a conflicting UUID should return an error")
+	}
+}
+
+// Pod attribution labels should be retained when present in the payload.
+func TestParseRetainsPodLabels(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-x",exported_namespace="inference",exported_pod="llm-abc",exported_container="server"} 55
+`
+	devices, err := Parse(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(devices))
+	}
+	d := devices[0]
+	if d.PodNamespace != "inference" {
+		t.Errorf("PodNamespace = %q, want inference", d.PodNamespace)
+	}
+	if d.PodName != "llm-abc" {
+		t.Errorf("PodName = %q, want llm-abc", d.PodName)
+	}
+	if d.ContainerName != "server" {
+		t.Errorf("ContainerName = %q, want server", d.ContainerName)
+	}
+}
+
+// Alternative (non-exported_) pod label variants should also be recognised.
+func TestParseAlternativePodLabels(t *testing.T) {
+	payload := `DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-x",namespace="inference",pod="llm-xyz",container="server"} 55
+`
+	devices, err := Parse(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(devices))
+	}
+	d := devices[0]
+	if d.PodNamespace != "inference" || d.PodName != "llm-xyz" {
+		t.Errorf("alternative pod labels not recognised: ns=%q pod=%q", d.PodNamespace, d.PodName)
+	}
+}
+
 // DCGM reports used and free framebuffer, never a total, so the percentage has
 // to be derived from both.
 func TestMemoryPercentageIsDerivedFromUsedAndFree(t *testing.T) {
