@@ -36,7 +36,10 @@ PF_PID=""
 
 cleanup() {
     local rc=$?
-    [ -n "${PF_PID}" ] && kill "${PF_PID}" 2>/dev/null || true
+    if [[ -n "${PF_PID}" ]] && kill -0 "${PF_PID}" 2>/dev/null; then
+        kill "${PF_PID}" 2>/dev/null || true
+        wait "${PF_PID}" 2>/dev/null || true
+    fi
     if kind get clusters 2>/dev/null | grep -q "^${KIND_CLUSTER}$"; then
         kind delete cluster --name "${KIND_CLUSTER}" 2>/dev/null || true
     fi
