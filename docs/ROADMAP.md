@@ -370,16 +370,49 @@ row isolation are not configured. TimescaleDB compression and continuous
 aggregates are not tested. These are operator concerns and are not part of IFA's
 default configuration.
 
-### 1. Per-pod GPU attribution
+### Done: Accurate GPU attribution in Kubernetes (Step 8C)
 
-A DCGM Exporter endpoint reports the GPUs on a *node*, not the GPUs belonging to
-one pod. On a node running several inference workloads, the utilisation IFA
-attributes to a target may belong to something else. DCGM's Kubernetes-aware
-labels carry pod and namespace; using them needs a mapping from workload to pods
-that the informer cache already has.
+The DCGM parser now retains GPU UUID, Hostname, and pod attribution labels per
+device. The collector implements a conservative, explicitly-scoped attribution
+policy, and every telemetry snapshot carries a `gpu_attribution_scope` field so
+API consumers know the measurement provenance:
 
-Until this lands, GPU findings are trustworthy on dedicated GPU nodes and
-approximate on shared ones. The docs say so; the API does not yet.
+| Scope | Meaning |
+|---|---|
+| `exclusive_device` | Metrics filtered to this workload's assigned GPU device(s) by UUID |
+| `node_observation` | All devices on the node — correct for dedicated GPU nodes |
+| `ambiguous` | UUID mapping returned devices not present in the DCGM payload |
+| `unavailable` | No DCGM configured or endpoint unreachable |
+
+The fix eliminates the original bug: when two workloads shared a DCGM endpoint,
+both received the node's highest GPU utilisation regardless of which GPU each
+owned. With UUID mapping enabled, each workload sees only its own device's
+metrics.
+
+**Upgrade path to exclusive-device attribution.** Set the annotation
+`nvidia.com/gpu.uuids` on inference pods with the comma-separated GPU UUIDs
+assigned by the device plugin. The standard NVIDIA device plugin does not set
+this annotation automatically (it uses runtime env vars not visible via the
+API server). Operators can populate it via a mutating webhook. DRA
+`ResourceClaim.status` as a future source is planned.
+
+**What this does not establish.** No real multi-GPU hardware was available;
+UUID-filtering logic is validated with synthetic fixtures and the race detector
+(`go test -race`). Time-slicing and MPS sharing detection requires information
+not available from DCGM device-level metrics alone and remains unsupported:
+both pods receive `exclusive_device` scope if each has a UUID annotation for
+the shared device. DRA ResourceClaim-based UUID discovery is planned but not
+yet implemented.
+
+### 1. DRA ResourceClaim-based GPU UUID mapping
+
+The standard NVIDIA device plugin assigns GPUs via runtime environment variables
+that are not visible in the Kubernetes API. Dynamic Resource Allocation (DRA,
+Kubernetes 1.26+) exposes the assignment through `ResourceClaim.status`, which
+IFA can read with a narrow additional ClusterRole grant
+(`resourceclaims`/`get,list,watch`). This would enable `exclusive_device`
+attribution on any cluster using the NVIDIA DRA driver, without requiring
+manual pod annotations.
 
 ### 2. Per-workload thresholds
 

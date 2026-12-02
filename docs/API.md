@@ -127,6 +127,7 @@ Filters: `namespace`, `workload`, `runtime`.
 
   "gpu_utilization_percent": 68,
   "gpu_memory_used_percent": 71.6,
+  "gpu_attribution_scope": "node_observation",
   "kv_cache_usage_percent": 58.08,
   "preemptions_per_sec": 0,
   "prefix_cache_hit_rate_percent": 62.0,
@@ -144,6 +145,23 @@ Filters: `namespace`, `workload`, `runtime`.
 
 `error_rate_percent` is `null` here because the target is vLLM, which exposes no
 failure counter. See [RUNTIMES.md](RUNTIMES.md).
+
+**`gpu_attribution_scope`** describes how the GPU metrics were attributed to
+this workload. It is always present when a DCGM endpoint is configured and
+omitted otherwise. Valid values:
+
+| Value | Meaning |
+|---|---|
+| `"node_observation"` | GPU metrics reflect all devices on the node. Correct for dedicated-GPU-node deployments; may include other workloads' activity on shared nodes. |
+| `"exclusive_device"` | GPU metrics were filtered to the device(s) exclusively assigned to this workload's pods, matched by GPU UUID. The figures reflect only those assigned devices. |
+| `"shared_device"` | The GPU device is shared with other pods (time-slicing, MPS). Device-level utilisation cannot be attributed to any single pod. |
+| `"ambiguous"` | Conflicting or contradictory attribution evidence was detected. GPU metrics are not used for diagnosis. |
+| `"unavailable"` | No DCGM endpoint configured or the endpoint was unreachable. GPU fields are `null`. |
+
+**Do not treat `"node_observation"` as proof that the measurement belongs
+exclusively to this workload.** On shared nodes it reflects aggregate node GPU
+activity. On dedicated nodes the distinction is irrelevant but the scope field
+makes the data provenance unambiguous for API consumers and dashboards.
 
 **Units.** Latencies are milliseconds. Percentages are 0–100 — note that both
 vLLM's KV-cache metric and Triton's GPU-utilisation metric are fractions in

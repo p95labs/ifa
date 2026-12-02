@@ -372,15 +372,46 @@ DCGM reports used and free framebuffer, never a total. A device exposing only on
 of them yields no percentage rather than a figure that is wrong by orders of
 magnitude.
 
-**Aggregation is max across devices.** One saturated GPU in a multi-GPU pod is
-what an operator needs to see; averaging hides it.
+**Aggregation is max across selected devices.** One saturated GPU in a
+multi-GPU pod is what an operator needs to see; averaging hides it.
 
-**Attribution caveat.** A DCGM Exporter endpoint reports the GPUs on a *node*,
-not the GPUs belonging to one pod. On a node running several inference workloads
-the utilisation IFA attributes to a target is the node's busiest GPU, which may
-belong to something else. On dedicated GPU nodes — the common arrangement for
-serving — the two coincide. Per-pod attribution would need DCGM's
-Kubernetes-aware labels and pod-to-GPU mapping, which is on the roadmap.
+**Attribution modes and `gpu_attribution_scope`.** A DCGM Exporter endpoint
+reports the GPUs on a *node*, not necessarily the GPUs belonging to one pod.
+IFA implements a conservative attribution policy with four outcomes:
+
+| Scope | When | Behaviour |
+|---|---|---|
+| `exclusive_device` | GPU UUID mapping is available (via pod annotation `nvidia.com/gpu.uuids`) | Metrics are filtered to the workload's assigned device(s) only. Cross-workload contamination is eliminated. |
+| `node_observation` | No UUID mapping available (standard deployment) | Max across all devices on the node. Correct for dedicated-GPU-node layouts. May include other workloads' activity on shared nodes. |
+| `ambiguous` | UUID mapping returned device(s) not present in the DCGM payload (stale mapping after pod migration, wrong endpoint) | GPU metrics are withheld. The workload's non-GPU telemetry is unaffected. |
+| `unavailable` | No `dcgm_url` configured or endpoint unreachable | GPU fields are `null`. |
+
+**Node observation vs. per-pod attribution.** `node_observation` does **not**
+mean the measurement belongs exclusively to the workload. On a dedicated node
+(the common arrangement for large model serving) every GPU on the node belongs
+to the workload and the measurement is correct. On a node running multiple
+inference pods the figures reflect node-wide GPU activity.
+
+**Upgrading to exclusive-device attribution.** Set the annotation
+`nvidia.com/gpu.uuids` on inference pods with the comma-separated list of GPU
+UUIDs assigned by the device plugin. IFA reads this annotation from the
+Kubernetes informer cache (no extra RBAC required) and uses it to filter the
+DCGM payload to only the workload's assigned devices.
+
+The standard NVIDIA device plugin does **not** set this annotation
+automatically — it injects GPU assignments as container environment variables
+at runtime, which are not visible via the Kubernetes API server. Operators who
+need per-workload attribution can populate the annotation via a mutating
+admission webhook or by patching pods after assignment. Dynamic Resource
+Allocation (DRA, Kubernetes 1.26+) exposes assignments via
+`ResourceClaim.status` and is a planned source for a future IFA release.
+
+**Pod labels on device-level metrics do not imply per-process measurements.**
+DCGM Exporter's Kubernetes-aware mode adds `exported_namespace`,
+`exported_pod` and `exported_container` labels to *profiling* metrics
+(`DCGM_FI_PROF_*`), not to *device-level* metrics (`DCGM_FI_DEV_*`). IFA
+parses those labels when present but never infers per-pod GPU utilisation from
+device-level data alone.
 
 ### Live validation — one NVIDIA L4, via a DCGM-compatible exporter
 

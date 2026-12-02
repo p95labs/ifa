@@ -116,6 +116,35 @@ are not measured at all, and `IFA-CAP-001`, `IFA-CAP-002`, `IFA-EFF-002` and
 `IFA-EFF-003` never run. IFA reports them as unmeasured rather than substituting
 KV-cache occupancy, which is not GPU utilisation however similar the units look.
 
+**GPU attribution scope.** When `dcgm_url` is set, every telemetry snapshot
+includes a `gpu_attribution_scope` field that describes how GPU metrics were
+attributed to this workload:
+
+- `node_observation` — all devices on the node are aggregated (correct for
+  dedicated GPU nodes; may include other workloads on shared nodes)
+- `exclusive_device` — only the device(s) assigned to this workload's pods,
+  matched by GPU UUID
+- `ambiguous` — UUID mapping returned devices not in the DCGM payload (stale
+  after pod migration); GPU metrics are withheld
+- `unavailable` — `dcgm_url` not configured or endpoint unreachable
+
+**Enabling exclusive-device attribution.** Add the annotation
+`nvidia.com/gpu.uuids` to inference pods with the comma-separated GPU UUIDs
+assigned by the NVIDIA device plugin:
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/gpu.uuids: "GPU-aaaa1111-bbbb-cccc-dddd-eeeeffffgggg"
+```
+
+IFA reads this annotation from the Kubernetes informer cache without any
+additional RBAC. The standard NVIDIA device plugin does **not** set this
+annotation automatically — GPU assignments are injected as container
+environment variables at runtime and are not visible via the Kubernetes API
+server. Set the annotation via a mutating admission webhook or by patching pods
+after the device plugin assigns GPUs.
+
 `deployment` is how replica counts are joined. Set it when the Deployment is
 named differently from the target.
 

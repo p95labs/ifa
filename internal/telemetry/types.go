@@ -58,7 +58,18 @@ type Snapshot struct {
 	// Memory and cache.
 	GPUUtilizationPct Metric `json:"gpu_utilization_percent"`
 	GPUMemoryUsedPct  Metric `json:"gpu_memory_used_percent"`
-	KVCacheUsagePct   Metric `json:"kv_cache_usage_percent"`
+	// GPUAttributionScope describes how the GPU metrics above were attributed
+	// to this workload. It tells API consumers whether the measurements are
+	// exclusively attributed to this workload's device(s), or are node-level
+	// observations that may include other workloads' activity.
+	//
+	// Rules that require workload-specific GPU data should not fire when the
+	// scope is ScopeAmbiguous or ScopeSharedDevice. ScopeNodeObservation is
+	// an honest measurement for dedicated-GPU-node deployments.
+	//
+	// The zero value is omitted from JSON (empty string serialises as omitempty).
+	GPUAttributionScope GPUAttributionScope `json:"gpu_attribution_scope,omitempty"`
+	KVCacheUsagePct     Metric              `json:"kv_cache_usage_percent"`
 	// PreemptionsPerSec is the rate at which the runtime evicts in-flight
 	// requests to reclaim KV-cache blocks. Unlike a cache-utilisation
 	// threshold it is a symptom rather than a proxy: a workload can sit at 95%
@@ -88,6 +99,50 @@ type Snapshot struct {
 	ScrapeDurationMs Metric   `json:"scrape_duration_ms"`
 	MetricsMissing   []string `json:"metrics_missing,omitempty"`
 }
+
+// GPUAttributionScope describes how GPU metrics were attributed to a workload.
+// It is included in every Snapshot where a DCGM endpoint was configured.
+//
+// Consumers should treat this as an enum: compare against the named constants,
+// not against arbitrary strings. The zero value (empty string) means the DCGM
+// endpoint was not configured; it serialises as omitempty and is equivalent to
+// ScopeUnavailable.
+type GPUAttributionScope string
+
+const (
+	// ScopeUnavailable means no DCGM endpoint was configured for this
+	// workload, or the endpoint was unreachable. GPU metric fields are
+	// unmeasured (null in JSON).
+	ScopeUnavailable GPUAttributionScope = "unavailable"
+
+	// ScopeNodeObservation means GPU metrics were obtained from a DCGM
+	// endpoint that reports all GPUs on a node. The measurements reflect the
+	// node's aggregate GPU activity and cannot be attributed exclusively to
+	// this workload. On a dedicated-GPU node (one inference workload per node)
+	// the distinction is irrelevant and the metrics are correct. On a shared
+	// node, the figures may include activity from other workloads.
+	//
+	// This is the common scope in a standard deployment without UUID mapping.
+	ScopeNodeObservation GPUAttributionScope = "node_observation"
+
+	// ScopeExclusiveDevice means GPU metrics were filtered to the device(s)
+	// exclusively assigned to this workload's pods, matched by GPU UUID from
+	// a device-allocation mapping. The figures reflect only those assigned
+	// devices, not any other GPU on the same node.
+	ScopeExclusiveDevice GPUAttributionScope = "exclusive_device"
+
+	// ScopeSharedDevice means the GPU device is shared with other pods
+	// (time-slicing, MPS, or similar). Device-level utilisation cannot be
+	// attributed to any single pod. GPU metrics are suppressed for
+	// per-workload diagnosis; the raw node-level observations are preserved.
+	ScopeSharedDevice GPUAttributionScope = "shared_device"
+
+	// ScopeAmbiguous means conflicting or contradictory attribution evidence
+	// was detected — for example, two series in the same payload carrying the
+	// same GPU index but different UUIDs, or a UUID mapping that names devices
+	// not present in the payload. GPU metrics are not used for diagnosis.
+	ScopeAmbiguous GPUAttributionScope = "ambiguous"
+)
 
 // Age returns how long ago the snapshot was taken relative to now.
 func (s Snapshot) Age(now time.Time) time.Duration {
