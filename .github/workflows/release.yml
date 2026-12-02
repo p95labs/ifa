@@ -118,7 +118,7 @@ jobs:
 
       # Install Cosign. Keyless signing uses a short-lived GitHub OIDC
       # certificate — no private key is stored anywhere.
-      - uses: sigstore/cosign-installer@v3.8.2
+      - uses: sigstore/cosign-installer@v4.1.4
 
       # Sign the immutable digest. The signature is pushed to the OCI registry
       # alongside the image and references the digest, not a mutable tag.
@@ -133,7 +133,7 @@ jobs:
       # Generate a Syft SBOM in SPDX JSON format for the published image.
       # The SBOM is produced from the actual registry image so it reflects
       # every layer that was pushed, not only the build context.
-      - uses: anchore/sbom-action@v0.18.0
+      - uses: anchore/sbom-action@v0.24.4
         id: sbom
         with:
           image: ${{ env.IMAGE_REF }}
