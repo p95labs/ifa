@@ -157,3 +157,21 @@ recommender:
 
     error_rate_pct: 2
     abort_rate_pct: 5
+
+  # Per-workload threshold overrides. Each entry applies partial overrides to
+  # one namespace/workload pair; omitted fields fall through to the global
+  # thresholds above. Validated at startup: an invalid override is a startup
+  # error rather than a silent no-op.
+  #
+  # workload_overrides:
+  #   - namespace: inference
+  #     workload: batch-summarizer
+  #     thresholds:
+  #       ttft_p95_ms: 10000        # batch tolerates 10 s TTFT
+  #       tokens_per_second_low: 50 # lower throughput expected
+  #   - namespace: inference
+  #     workload: chat-llama3
+  #     thresholds:
+  #       ttft_p95_ms: 500          # stricter for interactive chat
+  #       queue_waiting_requests: 4 # smaller queue before alerting
+  workload_overrides: []

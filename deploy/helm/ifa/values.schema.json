@@ -108,6 +108,47 @@
             "enabled": { "type": "boolean" },
             "token": { "type": "string" }
           }
+        },
+        "recommender": {
+          "type": "object",
+          "properties": {
+            "thresholds": { "type": "object" },
+            "workload_overrides": {
+              "type": "array",
+              "description": "Per-workload threshold overrides. Each entry applies partial overrides to one namespace/workload pair.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespace": { "type": "string" },
+                  "workload": { "type": "string", "minLength": 1 },
+                  "thresholds": {
+                    "type": "object",
+                    "properties": {
+                      "sustain_for":            { "type": "string" },
+                      "stale_after":            { "type": "string" },
+                      "queue_waiting_requests": { "type": "number", "minimum": 0 },
+                      "gpu_util_high_pct":      { "type": "number", "minimum": 0, "maximum": 100 },
+                      "gpu_util_low_pct":       { "type": "number", "minimum": 0, "maximum": 100 },
+                      "gpu_memory_high_pct":    { "type": "number", "minimum": 0, "maximum": 100 },
+                      "kv_cache_high_pct":      { "type": "number", "minimum": 0, "maximum": 100 },
+                      "preemptions_per_sec":    { "type": "number", "minimum": 0 },
+                      "ttft_p95_ms":            { "type": "number", "minimum": 0 },
+                      "e2e_p95_ms":             { "type": "number", "minimum": 0 },
+                      "queue_share_of_ttft_pct":{ "type": "number", "minimum": 0, "maximum": 100 },
+                      "tail_ratio_p99_p95":     { "type": "number", "minimum": 1 },
+                      "tokens_per_second_low":  { "type": "number", "minimum": 0 },
+                      "prefix_cache_hit_low_pct":{ "type": "number", "minimum": 0, "maximum": 100 },
+                      "error_rate_pct":         { "type": "number", "minimum": 0, "maximum": 100 },
+                      "abort_rate_pct":         { "type": "number", "minimum": 0, "maximum": 100 }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["workload"],
+                "additionalProperties": false
+              }
+            }
+          }
         }
       }
     }

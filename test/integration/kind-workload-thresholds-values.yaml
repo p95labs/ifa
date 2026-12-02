@@ -1,0 +1,48 @@
+# Helm values for the per-workload threshold integration test.
+#
+# Two targets point at the same busybox fixture (TTFT p95 ≈ 32 000 ms):
+#   • vllm-fixture         — no override; global ttft_p95_ms=1000 → IFA-LAT-002 fires
+#   • vllm-fixture-override — override ttft_p95_ms=50000 → IFA-LAT-002 does NOT fire
+#
+# Only CI-speed values differ from the defaults; all threshold semantics are
+# the same as production.
+
+image:
+  repository: ifa
+  tag: integration-test
+  pullPolicy: Never
+
+config:
+  cluster_name: kind-wt-integration
+
+  logging:
+    level: debug
+    format: text
+
+  collector:
+    interval: 5s
+    timeout: 4s
+    targets:
+      - name: vllm-fixture
+        namespace: inference
+        runtime: vllm
+        model_name: facebook/opt-125m
+        metrics_url: http://vllm-fixture.inference.svc:9090/metrics
+      - name: vllm-fixture-override
+        namespace: inference
+        runtime: vllm
+        model_name: facebook/opt-125m
+        metrics_url: http://vllm-fixture-override.inference.svc:9090/metrics
+
+  kubernetes:
+    enabled: true
+    namespace: inference
+
+  recommender:
+    thresholds:
+      sustain_for: 10s
+    workload_overrides:
+      - namespace: inference
+        workload: vllm-fixture-override
+        thresholds:
+          ttft_p95_ms: 50000

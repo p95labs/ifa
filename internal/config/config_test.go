@@ -478,3 +478,170 @@ func TestAPITokenNotLeakedInLogOutput(t *testing.T) {
 		t.Errorf("api_auth enabled state missing from startup log: %s", out)
 	}
 }
+
+// ── Per-workload threshold overrides ────────────────────────────────────────
+
+func TestWorkloadOverride_ParsesPartialYAML(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      workload: batch
+      thresholds:
+        ttft_p95_ms: 10000
+        tokens_per_second_low: 50
+`)
+	cfg, err := Load(path, true)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	ovs := cfg.Recommender.WorkloadOverrides
+	if len(ovs) != 1 {
+		t.Fatalf("got %d overrides, want 1", len(ovs))
+	}
+	ov := ovs[0]
+	if ov.Namespace != "inference" || ov.Workload != "batch" {
+		t.Errorf("override identity = %s/%s, want inference/batch", ov.Namespace, ov.Workload)
+	}
+	if ov.Thresholds.TTFTP95Ms == nil || *ov.Thresholds.TTFTP95Ms != 10000 {
+		t.Errorf("TTFTP95Ms = %v, want 10000", ov.Thresholds.TTFTP95Ms)
+	}
+	if ov.Thresholds.TokensPerSecondLow == nil || *ov.Thresholds.TokensPerSecondLow != 50 {
+		t.Errorf("TokensPerSecondLow = %v, want 50", ov.Thresholds.TokensPerSecondLow)
+	}
+	// Fields not in the override must stay nil (not inherit from global yet).
+	if ov.Thresholds.GPUUtilHighPct != nil {
+		t.Errorf("GPUUtilHighPct should be nil when not overridden, got %v", ov.Thresholds.GPUUtilHighPct)
+	}
+}
+
+func TestWorkloadOverride_UnsetFieldsInheritGlobal(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  thresholds:
+    ttft_p95_ms: 2000
+  workload_overrides:
+    - namespace: inference
+      workload: chat
+      thresholds:
+        queue_waiting_requests: 4
+`)
+	cfg, err := Load(path, true)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	eff := cfg.WorkloadThresholdsFor("inference/chat")
+	if eff.QueueWaitingRequests != 4 {
+		t.Errorf("QueueWaitingRequests = %.0f, want 4", eff.QueueWaitingRequests)
+	}
+	// TTFT was not overridden: must come from the global (2000).
+	if eff.TTFTP95Ms != 2000 {
+		t.Errorf("TTFTP95Ms = %.0f, want 2000 (global)", eff.TTFTP95Ms)
+	}
+}
+
+func TestWorkloadThresholdsFor_UnknownKeyReturnsGlobal(t *testing.T) {
+	cfg := Default()
+	global := cfg.Thresholds()
+	got := cfg.WorkloadThresholdsFor("inference/no-such-workload")
+	if got != global {
+		t.Error("unknown workload key should return global thresholds unchanged")
+	}
+}
+
+func TestWorkloadOverride_InvalidMergeRejectedAtStartup(t *testing.T) {
+	// Inverting the GPU bands in a per-workload override must be a startup error.
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      workload: bad
+      thresholds:
+        gpu_util_high_pct: 20
+        gpu_util_low_pct: 80
+`)
+	_, err := Load(path, true)
+	if err == nil {
+		t.Fatal("expected startup error for inverted GPU bands in workload override, got nil")
+	}
+	if !strings.Contains(err.Error(), "gpu_util_low_pct") {
+		t.Errorf("error should mention the offending field, got: %v", err)
+	}
+}
+
+func TestWorkloadOverride_MissingWorkloadNameRejected(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      thresholds:
+        ttft_p95_ms: 5000
+`)
+	_, err := Load(path, true)
+	if err == nil {
+		t.Fatal("expected startup error for missing workload name, got nil")
+	}
+	if !strings.Contains(err.Error(), "workload") {
+		t.Errorf("error should mention workload, got: %v", err)
+	}
+}
+
+func TestWorkloadOverride_DuplicateKeyRejected(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      workload: svc
+      thresholds:
+        ttft_p95_ms: 500
+    - namespace: inference
+      workload: svc
+      thresholds:
+        ttft_p95_ms: 1500
+`)
+	_, err := Load(path, true)
+	if err == nil {
+		t.Fatal("expected startup error for duplicate workload_override key, got nil")
+	}
+	if !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("error should mention duplicate, got: %v", err)
+	}
+}
+
+func TestWorkloadOverride_UnknownFieldRejected(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      workload: svc
+      thresholds:
+        ttft_p95_ms_typo: 500
+`)
+	_, err := Load(path, true)
+	if err == nil {
+		t.Fatal("expected startup error for unknown field in workload override, got nil")
+	}
+}
+
+func TestWorkloadOverride_StringMentionsCount(t *testing.T) {
+	path := writeConfig(t, `
+recommender:
+  workload_overrides:
+    - namespace: inference
+      workload: a
+      thresholds:
+        ttft_p95_ms: 5000
+    - namespace: inference
+      workload: b
+      thresholds:
+        ttft_p95_ms: 3000
+`)
+	cfg, err := Load(path, true)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	out := cfg.String()
+	if !strings.Contains(out, "workload_threshold_overrides=2") {
+		t.Errorf("startup log missing override count: %s", out)
+	}
+}

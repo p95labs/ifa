@@ -298,7 +298,7 @@ func newPipeline(t *testing.T, fixtureSrv *httptest.Server, webhookURL string, o
 		Logger:      discardLog(),
 		Metrics:     reg,
 		OnCycle: func() {
-			recs := engine.Analyze(store.Latest(), store.History)
+			recs := engine.Analyze(store.Latest(), store.History, nil)
 			sender.Notify(recs)
 		},
 	})

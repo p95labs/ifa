@@ -70,7 +70,7 @@ func analyze(t *testing.T, window []telemetry.Snapshot, th Thresholds) []telemet
 	eng := NewEngine(th)
 	eng.now = func() time.Time { return epoch }
 	latest := window[len(window)-1]
-	return eng.Analyze([]telemetry.Snapshot{latest}, func(string) []telemetry.Snapshot { return window })
+	return eng.Analyze([]telemetry.Snapshot{latest}, func(string) []telemetry.Snapshot { return window }, nil)
 }
 
 func codes(recs []telemetry.Recommendation) map[string]telemetry.Recommendation {
@@ -731,10 +731,10 @@ func TestRuntimeScopedRulesDoNotFireForOtherRuntimes(t *testing.T) {
 func TestAnalyzeWithoutHistoryDoesNotPanic(t *testing.T) {
 	eng := NewEngine(DefaultThresholds())
 	snap := telemetry.Snapshot{Timestamp: time.Now(), WorkloadName: "w", Runtime: telemetry.RuntimeVLLM}
-	if recs := eng.Analyze([]telemetry.Snapshot{snap}, nil); recs == nil {
+	if recs := eng.Analyze([]telemetry.Snapshot{snap}, nil, nil); recs == nil {
 		t.Error("Analyze returned nil rather than an empty slice")
 	}
-	if recs := eng.Analyze(nil, nil); len(recs) != 0 {
+	if recs := eng.Analyze(nil, nil, nil); len(recs) != 0 {
 		t.Errorf("Analyze on no input returned %d findings", len(recs))
 	}
 }
@@ -758,7 +758,7 @@ func BenchmarkAnalyze(b *testing.B) {
 
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		if len(eng.Analyze(latest, lookup)) == 0 {
+		if len(eng.Analyze(latest, lookup, nil)) == 0 {
 			b.Fatal("no findings")
 		}
 	}

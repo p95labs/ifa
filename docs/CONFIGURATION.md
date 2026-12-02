@@ -162,6 +162,70 @@ curl -s localhost:8080/api/v1/rules | jq .thresholds
 The keys and duration formats in that response match the config file exactly, so
 you can diff them.
 
+## Per-workload threshold overrides
+
+Different inference workloads can have different budgets — a batch summariser
+tolerates a 10 s TTFT while an interactive chat endpoint should alert at 500 ms.
+Overrides are **partial**: only the fields you list change; every other threshold
+falls through to the global default.
+
+```yaml
+recommender:
+  thresholds:
+    ttft_p95_ms: 1000          # global default
+  workload_overrides:
+    - namespace: inference
+      workload: batch-summarizer
+      thresholds:
+        ttft_p95_ms: 10000     # batch budget
+        tokens_per_second_low: 50
+    - namespace: inference
+      workload: chat-llama3
+      thresholds:
+        ttft_p95_ms: 500       # stricter for interactive chat
+        queue_waiting_requests: 4
+```
+
+Rules:
+
+- The `workload` field is **required**; `namespace` defaults to empty string
+  (bare name) when omitted.
+- Every explicitly set field is validated at startup using the same rules as the
+  global thresholds. An invalid override — such as inverted GPU bands — is a
+  startup error.
+- Duplicate `namespace/workload` pairs are rejected at startup.
+- A workload that has no matching override receives exactly the global defaults.
+
+To inspect the effective (merged) thresholds per workload at runtime:
+
+```bash
+curl -s localhost:8080/api/v1/rules | jq .workload_overrides
+```
+
+Each entry in `workload_overrides` shows the **fully-merged** result — global
+defaults with override fields applied — so you can see the exact values that
+will be compared against telemetry, without needing to understand the merge
+rules yourself.
+
+Overrides are applied to both the API (`/api/v1/recommendations`) and to webhook
+alerting, so the same effective thresholds govern both surfaces.
+
+### Helm
+
+```yaml
+config:
+  recommender:
+    workload_overrides:
+      - namespace: inference
+        workload: batch-summarizer
+        thresholds:
+          ttft_p95_ms: 10000
+```
+
+The override list is part of the ConfigMap (not a Secret), because it contains
+no credentials — only numbers and strings that are safe to review in a pull
+request.
+
 ## Retention
 
 ```yaml

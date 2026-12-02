@@ -54,6 +54,17 @@ type MetricsHandler interface {
 	RecordAnalysis(severities []string)
 }
 
+// WorkloadOverrideDoc is the API representation of a per-workload threshold
+// override for the /api/v1/rules endpoint. It shows the effective merged
+// thresholds — global defaults with override fields applied — so callers can
+// see exactly what thresholds will be used for a given workload without having
+// to understand the merge rules themselves.
+type WorkloadOverrideDoc struct {
+	Namespace  string                 `json:"namespace"`
+	Workload   string                 `json:"workload"`
+	Thresholds recommender.Thresholds `json:"thresholds"`
+}
+
 // Options configures the server.
 type Options struct {
 	Store     TelemetrySource
@@ -69,6 +80,13 @@ type Options struct {
 	// The value must come from a Kubernetes Secret (via IFA_API_TOKEN); it
 	// must never appear in a ConfigMap or in logs.
 	Token string
+	// ThresholdOverrides, when non-nil, is called per workload to obtain the
+	// effective Thresholds for that workload. nil means global thresholds are
+	// used for every workload.
+	ThresholdOverrides recommender.ThresholdFunc
+	// WorkloadOverrideDocs is the list of per-workload overrides returned by
+	// /api/v1/rules. Each entry carries the fully-merged effective thresholds.
+	WorkloadOverrideDocs []WorkloadOverrideDoc
 }
 
 // HealthInfo describes the running configuration.
@@ -261,10 +279,15 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, doc)
 	}
+	overrides := s.opts.WorkloadOverrideDocs
+	if overrides == nil {
+		overrides = []WorkloadOverrideDoc{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"items":      items,
-		"count":      len(items),
-		"thresholds": s.opts.Engine.Thresholds(),
+		"items":              items,
+		"count":              len(items),
+		"thresholds":         s.opts.Engine.Thresholds(),
+		"workload_overrides": overrides,
 	})
 }
 
@@ -303,7 +326,7 @@ func (s *Server) filteredRecommendations(r *http.Request) ([]telemetry.Recommend
 		return nil, err
 	}
 
-	recs := s.opts.Engine.Analyze(s.opts.Store.Latest(), s.opts.Store.History)
+	recs := s.opts.Engine.Analyze(s.opts.Store.Latest(), s.opts.Store.History, s.opts.ThresholdOverrides)
 
 	// Record the full analysis before filtering: the self-metric should
 	// describe what the engine found, not what one client asked to see.
