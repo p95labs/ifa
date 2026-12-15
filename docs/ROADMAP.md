@@ -379,7 +379,8 @@ API consumers know the measurement provenance:
 
 | Scope | Meaning |
 |---|---|
-| `exclusive_device` | Metrics filtered to this workload's assigned GPU device(s) by UUID |
+| `exclusive_device` | Metrics filtered to this workload's assigned GPU device(s) by UUID, and no other active workload is known to claim the same UUID(s) |
+| `shared_device` | UUID mapping available but sharing detected (another active workload claims the same UUID); GPU metrics withheld |
 | `node_observation` | All devices on the node — correct for dedicated GPU nodes |
 | `ambiguous` | UUID mapping returned devices not present in the DCGM payload |
 | `unavailable` | No DCGM configured or endpoint unreachable |
@@ -389,20 +390,56 @@ both received the node's highest GPU utilisation regardless of which GPU each
 owned. With UUID mapping enabled, each workload sees only its own device's
 metrics.
 
+### Done: Shared-GPU safety and kind E2E coverage (Step 8C.1)
+
+Step 8C left one correctness gap: when two different workloads both annotated
+the same GPU UUID (time-slicing), each received `exclusive_device` scope and
+the same device-wide utilisation figure, as if they each owned the device
+independently. That is misleading and can produce false GPU-saturated diagnoses.
+
+Step 8C.1 closes that gap:
+
+- The Kubernetes watcher's `IsGPUShared` method scans the informer cache for
+  pods of *other* deployments that claim any of the same UUIDs. When overlap is
+  found, the collector emits `shared_device` and withholds GPU utilisation and
+  framebuffer metrics for both workloads.
+- GPU-dependent rules (`IFA-CAP-001`, `IFA-CAP-002`, `IFA-EFF-002`,
+  `IFA-EFF-003`) already refused to fire on unmeasured fields; no rule changes
+  were needed.
+- A new kind integration test (`scripts/kind-gpu-attribution-integration.sh`)
+  validates three scenarios end-to-end using synthetic DCGM payloads in a real
+  kind cluster (no physical GPU required): exclusive isolation, shared-GPU
+  safety, and node-observation fallback.
+- A regression test (`TestAttributionCase06b_SingleWorkloadNoFalseSharing`)
+  guards against false-positive sharing detection when only one workload holds
+  a UUID.
+
 **Upgrade path to exclusive-device attribution.** Set the annotation
 `nvidia.com/gpu.uuids` on inference pods with the comma-separated GPU UUIDs
 assigned by the device plugin. The standard NVIDIA device plugin does not set
 this annotation automatically (it uses runtime env vars not visible via the
-API server). Operators can populate it via a mutating webhook. DRA
-`ResourceClaim.status` as a future source is planned.
+API server). Operators can populate it via a mutating webhook.
+
+**Known limitations of the sharing check:**
+- Detection is bounded by the informer's visibility. A namespace-scoped watcher
+  cannot detect cross-namespace sharing from outside that namespace.
+- Two replicas of the *same* Deployment that both claim the same GPU are not
+  flagged by the cross-workload check; that intra-deployment scenario is rare
+  and is documented as a gap.
+- A `false` result (no sharing detected) does not prove global hardware
+  exclusivity — it only means no overlap was visible in the informer cache at
+  that moment.
+- The `nvidia.com/gpu.uuids` annotation is a mapping hint set by operators, not
+  an authoritative allocation proof. Physical hardware exclusivity cannot be
+  established from the Kubernetes API alone without an additional trusted
+  allocation source (see DRA roadmap item below).
 
 **What this does not establish.** No real multi-GPU hardware was available;
-UUID-filtering logic is validated with synthetic fixtures and the race detector
-(`go test -race`). Time-slicing and MPS sharing detection requires information
-not available from DCGM device-level metrics alone and remains unsupported:
-both pods receive `exclusive_device` scope if each has a UUID annotation for
-the shared device. DRA ResourceClaim-based UUID discovery is planned but not
-yet implemented.
+UUID-filtering and sharing-detection logic is validated with synthetic DCGM
+fixtures, the race detector (`go test -race`), and the kind integration test.
+Physical time-slicing behavior and MPS scheduling remain unvalidated without
+GPU hardware. DRA ResourceClaim-based UUID discovery is planned but not yet
+implemented.
 
 ### 1. DRA ResourceClaim-based GPU UUID mapping
 
@@ -414,13 +451,12 @@ IFA can read with a narrow additional ClusterRole grant
 attribution on any cluster using the NVIDIA DRA driver, without requiring
 manual pod annotations.
 
-### 2. Per-workload thresholds
+### 2. Per-workload thresholds — Done (Step 8B)
 
-Thresholds are global. A batch scoring pipeline and an interactive chat endpoint
-have genuinely different definitions of "slow", and sharing one set means either
-the batch workload is permanently on fire or the chat endpoint's real problems
-are under the line. A per-target override block, falling back to the global set,
-is the obvious shape.
+Per-target threshold overrides are implemented. A per-target `thresholds` block
+in the Helm / config values overrides specific thresholds for a single workload
+while all other workloads continue using the global defaults. See
+`docs/CONFIGURATION.md` for the override syntax.
 
 ### 3. A finding lifecycle
 

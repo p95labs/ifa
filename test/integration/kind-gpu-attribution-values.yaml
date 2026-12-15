@@ -1,0 +1,101 @@
+# Helm values override for the kind GPU-attribution integration test.
+#
+# This file is used ONLY by scripts/kind-gpu-attribution-integration.sh.
+# It tests Step 8C.1: shared-GPU safety and per-workload UUID isolation.
+#
+# Architecture
+# ────────────
+# A single dynserver instance serves synthetic DCGM exposition at:
+#   /scenario/gpu-dcgm-dual/dcgm   — two distinct GPUs (UUID-A 95%, UUID-B 5%)
+#   /scenario/gpu-dcgm-shared/dcgm — one shared GPU   (UUID-SHARED 75%)
+# and minimal vLLM exposition at:
+#   /scenario/gpu-attr/metrics     — 10 waiting requests, low throughput
+#
+# Five workloads are configured:
+#   workload-a: pod annotation UUID=GPU-TEST-AAAA, dcgm=dual  → exclusive_device, util≈95
+#   workload-b: pod annotation UUID=GPU-TEST-BBBB, dcgm=dual  → exclusive_device, util≈5
+#   workload-c: pod annotation UUID=GPU-TEST-SHARED, dcgm=shared,  shared with workload-d
+#   workload-d: pod annotation UUID=GPU-TEST-SHARED, dcgm=shared,  shared with workload-c
+#               → shared_device for c and d; GPU metrics withheld
+#   workload-e: no UUID annotation, dcgm=dual → node_observation, util≈95 (max across node)
+#
+# Kubernetes discovery is ENABLED so IFA reads pod annotations from
+# the gpu-attr-test namespace. Explicit targets override scrape URLs.
+#
+# All payloads are labelled as synthetic integration-test data.
+
+image:
+  repository: ifa
+  tag: integration-test
+  pullPolicy: Never
+
+config:
+  cluster_name: kind-gpu-attribution
+
+  logging:
+    level: debug
+    format: text
+
+  collector:
+    interval: 5s
+    timeout: 4s
+    targets:
+      # Scenario 1a — isolated exclusive GPU (high utilisation)
+      # workload-a is annotated nvidia.com/gpu.uuids=GPU-TEST-AAAA.
+      # IFA must report ~95% util and exclusive_device scope.
+      - name: workload-a
+        namespace: gpu-attr-test
+        runtime: vllm
+        model_name: synthetic/gpu-attr
+        metrics_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-attr/metrics
+        dcgm_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-dcgm-dual/dcgm
+
+      # Scenario 1b — isolated exclusive GPU (low utilisation)
+      # workload-b is annotated nvidia.com/gpu.uuids=GPU-TEST-BBBB.
+      # IFA must report ~5% util and exclusive_device scope.
+      # Without attribution this would report 95% (the other GPU's value).
+      - name: workload-b
+        namespace: gpu-attr-test
+        runtime: vllm
+        model_name: synthetic/gpu-attr
+        metrics_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-attr/metrics
+        dcgm_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-dcgm-dual/dcgm
+
+      # Scenario 2a — shared GPU (time-slicing simulation)
+      # workload-c and workload-d both annotated GPU-TEST-SHARED.
+      # IFA must detect sharing and report shared_device with null GPU metrics.
+      - name: workload-c
+        namespace: gpu-attr-test
+        runtime: vllm
+        model_name: synthetic/gpu-attr
+        metrics_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-attr/metrics
+        dcgm_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-dcgm-shared/dcgm
+
+      # Scenario 2b — shared GPU peer
+      - name: workload-d
+        namespace: gpu-attr-test
+        runtime: vllm
+        model_name: synthetic/gpu-attr
+        metrics_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-attr/metrics
+        dcgm_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-dcgm-shared/dcgm
+
+      # Scenario 3 — no UUID annotation (backward-compatible node_observation)
+      # workload-e has no gpu.uuids annotation.
+      # IFA must fall back to ScopeNodeObservation with max(95%, 5%) = 95%.
+      - name: workload-e
+        namespace: gpu-attr-test
+        runtime: vllm
+        model_name: synthetic/gpu-attr
+        metrics_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-attr/metrics
+        dcgm_url: http://dynserver.gpu-attr-test.svc:9100/scenario/gpu-dcgm-dual/dcgm
+
+  kubernetes:
+    enabled: true
+    namespace: "gpu-attr-test"
+    # Watch all pods bearing the inference label; the stub deployments carry
+    # inference.io/runtime=vllm so the informer cache includes their pods.
+    label_selector: "inference.io/runtime=vllm"
+
+  recommender:
+    thresholds:
+      sustain_for: 10s

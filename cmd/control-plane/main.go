@@ -106,9 +106,10 @@ func run() error {
 
 	// ── Kubernetes discovery ─────────────────────────────────────────────────
 	var (
-		watcher   *k8s.Watcher
-		workloads collector.WorkloadLookup
-		apiSource api.WorkloadSource
+		watcher    *k8s.Watcher
+		workloads  collector.WorkloadLookup
+		gpuDevices collector.GPUDeviceLookup
+		apiSource  api.WorkloadSource
 	)
 	if cfg.Kubernetes.Enabled {
 		watcher, err = k8s.NewWatcher(k8s.Options{
@@ -127,6 +128,7 @@ func run() error {
 			watcher = nil
 		} else {
 			workloads = watcher
+			gpuDevices = watcher
 			apiSource = workloadAdapter{watcher}
 		}
 	}
@@ -178,6 +180,7 @@ func run() error {
 		Logger:       log,
 		Metrics:      reg,
 		Workloads:    workloads,
+		GPUDevices:   gpuDevices,
 		OnFirstCycle: func() { readyOnce.Do(func() { close(collectorReady) }) },
 		OnCycle: func() {
 			if alertSender == nil {

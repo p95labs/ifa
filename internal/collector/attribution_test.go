@@ -82,6 +82,33 @@ func (s *stubGPUDevices) GPUDeviceUUIDs(namespace, name string) ([]string, bool)
 	return v, ok && len(v) > 0
 }
 
+// IsGPUShared returns true when any UUID in uuids also appears in the entry for
+// a different workload. This mirrors the production watcher's behaviour: scan
+// all known entries and flag UUID overlap with a different namespace/name pair.
+func (s *stubGPUDevices) IsGPUShared(claimerNS, claimerDeploy string, uuids []string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(uuids) == 0 {
+		return false
+	}
+	uuidSet := make(map[string]bool, len(uuids))
+	for _, u := range uuids {
+		uuidSet[u] = true
+	}
+	claimerKey := claimerNS + "/" + claimerDeploy
+	for key, otherUUIDs := range s.data {
+		if key == claimerKey {
+			continue
+		}
+		for _, u := range otherUUIDs {
+			if uuidSet[u] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *stubGPUDevices) set(namespace, name string, uuids []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,14 +313,12 @@ func TestAttributionCase05_TwoNamespacesSameWorkloadName(t *testing.T) {
 
 // --- Case 6: Two pods sharing one physical GPU -------------------------------
 
-// Two workloads both have UUID mapping to the same GPU device (time-slicing).
-// The collector does NOT know about sharing — it reports each workload's
-// assigned UUIDs individually. The result is ScopeExclusiveDevice for each
-// (since each has an explicit UUID mapping), but the values reflect the SAME
-// physical device. Documentation must make this limitation clear.
-//
-// IFA cannot currently detect time-slicing without additional metadata beyond
-// what is available from DCGM exporter and the K8s API alone.
+// Two workloads both have UUID annotation pointing at the same physical GPU
+// (time-slicing or MPS scenario). IFA detects that both workloads reference
+// the same UUID and downgrades attribution to ScopeSharedDevice. GPU
+// utilisation and framebuffer metrics are withheld so that device-wide
+// measurements are not incorrectly attributed as independent per-workload
+// figures. GPU-dependent rules will not fire for either workload.
 func TestAttributionCase06_TwoPodsShareOneGPU(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, dcgmOneGPU(75, 20000))
@@ -304,7 +329,7 @@ func TestAttributionCase06_TwoPodsShareOneGPU(t *testing.T) {
 	}))
 	defer metricsSrv.Close()
 
-	// Both workloads are assigned the same GPU UUID (time-slicing scenario).
+	// Both workloads are annotated with the same GPU UUID (time-slicing).
 	gpuDevices := newStubGPUDevices(map[string][]string{
 		"inference/workload-a": {"GPU-aaa"},
 		"inference/workload-b": {"GPU-aaa"},
@@ -321,16 +346,59 @@ func TestAttributionCase06_TwoPodsShareOneGPU(t *testing.T) {
 	snapA, _ := c.Scrape(context.Background(), c.Targets()[0])
 	snapB, _ := c.Scrape(context.Background(), c.Targets()[1])
 
-	// Both workloads report the same (shared) device at ScopeExclusiveDevice.
-	// This is correct from the data perspective — each has an explicit UUID
-	// mapping — but the values are identical because it is the same hardware.
-	// Until IFA can detect sharing (e.g. via DRA ResourceClaims), this is the
-	// best available behaviour.
-	if snapA.GPUAttributionScope != telemetry.ScopeExclusiveDevice {
-		t.Errorf("workload-a scope = %q, want exclusive_device", snapA.GPUAttributionScope)
+	// Both workloads detect sharing and must report ScopeSharedDevice.
+	if snapA.GPUAttributionScope != telemetry.ScopeSharedDevice {
+		t.Errorf("workload-a scope = %q, want shared_device (UUID claimed by both workloads)", snapA.GPUAttributionScope)
 	}
-	if snapB.GPUAttributionScope != telemetry.ScopeExclusiveDevice {
-		t.Errorf("workload-b scope = %q, want exclusive_device", snapB.GPUAttributionScope)
+	if snapB.GPUAttributionScope != telemetry.ScopeSharedDevice {
+		t.Errorf("workload-b scope = %q, want shared_device (UUID claimed by both workloads)", snapB.GPUAttributionScope)
+	}
+	// GPU metrics must be withheld: device-wide figures are not attributable
+	// to any individual workload when the device is time-sliced.
+	if snapA.GPUUtilizationPct.OK {
+		t.Errorf("workload-a GPUUtilizationPct should be unmeasured for shared_device, got %v", snapA.GPUUtilizationPct)
+	}
+	if snapB.GPUUtilizationPct.OK {
+		t.Errorf("workload-b GPUUtilizationPct should be unmeasured for shared_device, got %v", snapB.GPUUtilizationPct)
+	}
+	if snapA.GPUMemoryUsedPct.OK {
+		t.Errorf("workload-a GPUMemoryUsedPct should be unmeasured for shared_device, got %v", snapA.GPUMemoryUsedPct)
+	}
+	if snapB.GPUMemoryUsedPct.OK {
+		t.Errorf("workload-b GPUMemoryUsedPct should be unmeasured for shared_device, got %v", snapB.GPUMemoryUsedPct)
+	}
+	// Inference telemetry must still be collected normally.
+	if !snapA.RequestsWaiting.OK {
+		t.Error("workload-a inference telemetry was lost along with GPU metrics")
+	}
+	if !snapB.RequestsWaiting.OK {
+		t.Error("workload-b inference telemetry was lost along with GPU metrics")
+	}
+}
+
+// --- Case 6b: Single workload with UUID annotation — no false sharing --------
+
+// When only one workload has a UUID annotation, IsGPUShared must return false
+// and attribution must be ScopeExclusiveDevice. This guards against false
+// positives where the sharing check incorrectly fires when there is no
+// competing workload.
+func TestAttributionCase06b_SingleWorkloadNoFalseSharing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, dcgmOneGPU(80, 15000))
+	}))
+	defer srv.Close()
+
+	// Only one workload in the stub — no sharing candidate.
+	gpuDevices := newStubGPUDevices(map[string][]string{
+		"inference/llm": {"GPU-aaa"},
+	})
+	snap := scrapeWithDCGM(t, srv, &Options{GPUDevices: gpuDevices})
+
+	if snap.GPUAttributionScope != telemetry.ScopeExclusiveDevice {
+		t.Errorf("scope = %q, want exclusive_device (sole workload, no sharing)", snap.GPUAttributionScope)
+	}
+	if !snap.GPUUtilizationPct.OK || snap.GPUUtilizationPct.Value != 80 {
+		t.Errorf("GPUUtilizationPct = %v, want 80 (exclusive, unshared device)", snap.GPUUtilizationPct)
 	}
 }
 

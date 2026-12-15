@@ -413,3 +413,116 @@ func TestGPUDeviceUUIDsNamespaceIsolation(t *testing.T) {
 		}
 	}
 }
+
+// ── IsGPUShared tests ─────────────────────────────────────────────────────────
+
+// TestIsGPUShared_TwoDifferentDeployments verifies that sharing is detected
+// when two different deployments both annotate pods with the same UUID.
+func TestIsGPUShared_TwoDifferentDeployments(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "workload-a", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod-a", "workload-a", "GPU-shared"),
+		deployment("inference", "workload-b", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod-b", "workload-b", "GPU-shared"),
+	)
+
+	if !w.IsGPUShared("inference", "workload-a", []string{"GPU-shared"}) {
+		t.Error("IsGPUShared should return true: GPU-shared is also claimed by workload-b")
+	}
+	if !w.IsGPUShared("inference", "workload-b", []string{"GPU-shared"}) {
+		t.Error("IsGPUShared should return true: GPU-shared is also claimed by workload-a")
+	}
+}
+
+// TestIsGPUShared_NoOtherWorkload verifies that IsGPUShared returns false when
+// only one workload claims the UUID.
+func TestIsGPUShared_NoOtherWorkload(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod", "llm", "GPU-exclusive"),
+	)
+
+	if w.IsGPUShared("inference", "llm", []string{"GPU-exclusive"}) {
+		t.Error("IsGPUShared should return false: only one workload claims GPU-exclusive")
+	}
+}
+
+// TestIsGPUShared_SameDeploymentMultiplePods verifies that multiple pods of the
+// same deployment claiming the same UUID do NOT trigger sharing detection.
+// Same-deployment pods are excluded from the scan.
+func TestIsGPUShared_SameDeploymentMultiplePods(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 2, 2, nil, nil),
+		podWithGPUUUIDs("inference", "llm-pod-a", "llm", "GPU-ts"),
+		podWithGPUUUIDs("inference", "llm-pod-b", "llm", "GPU-ts"),
+	)
+
+	// Both pods belong to the same deployment — this is intra-deployment
+	// time-slicing; we do not flag it as cross-workload sharing here.
+	if w.IsGPUShared("inference", "llm", []string{"GPU-ts"}) {
+		t.Error("IsGPUShared should return false: both pods belong to the same deployment")
+	}
+}
+
+// TestIsGPUShared_CrossNamespace verifies that sharing across namespaces is
+// detected when the watcher is cluster-scoped (Namespace="").
+func TestIsGPUShared_CrossNamespace(t *testing.T) {
+	w := startWatcher(t, Options{},
+		deployment("ns-a", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("ns-a", "pod-a", "llm", "GPU-cross"),
+		deployment("ns-b", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("ns-b", "pod-b", "llm", "GPU-cross"),
+	)
+
+	if !w.IsGPUShared("ns-a", "llm", []string{"GPU-cross"}) {
+		t.Error("IsGPUShared should return true: GPU-cross is also claimed in ns-b")
+	}
+}
+
+// TestIsGPUShared_EmptyUUIDs verifies that an empty UUID list never triggers
+// sharing detection.
+func TestIsGPUShared_EmptyUUIDs(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "llm", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod", "llm", "GPU-aaa"),
+	)
+	if w.IsGPUShared("inference", "llm", nil) {
+		t.Error("IsGPUShared should return false for empty UUID list")
+	}
+	if w.IsGPUShared("inference", "llm", []string{}) {
+		t.Error("IsGPUShared should return false for empty UUID list")
+	}
+}
+
+// TestIsGPUShared_UnknownDeployment verifies that IsGPUShared returns false
+// (safe default) when the requesting deployment is unknown.
+func TestIsGPUShared_UnknownDeployment(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "other", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod", "other", "GPU-aaa"),
+	)
+	// "llm" does not exist in the cache.
+	if w.IsGPUShared("inference", "llm", []string{"GPU-aaa"}) {
+		t.Error("IsGPUShared should return false for unknown deployment")
+	}
+}
+
+// TestIsGPUShared_PartialOverlap verifies that sharing is detected when only
+// one UUID from a multi-GPU workload is shared.
+func TestIsGPUShared_PartialOverlap(t *testing.T) {
+	w := startWatcher(t, Options{Namespace: "inference"},
+		deployment("inference", "workload-a", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod-a", "workload-a", "GPU-exclusive,GPU-shared"),
+		deployment("inference", "workload-b", 1, 1, nil, nil),
+		podWithGPUUUIDs("inference", "pod-b", "workload-b", "GPU-shared"),
+	)
+
+	// workload-a claims two GPUs; one is also claimed by workload-b.
+	if !w.IsGPUShared("inference", "workload-a", []string{"GPU-exclusive", "GPU-shared"}) {
+		t.Error("IsGPUShared should return true: GPU-shared overlaps with workload-b")
+	}
+	// workload-b claims only the shared GPU.
+	if !w.IsGPUShared("inference", "workload-b", []string{"GPU-shared"}) {
+		t.Error("IsGPUShared should return true: GPU-shared overlaps with workload-a")
+	}
+}
