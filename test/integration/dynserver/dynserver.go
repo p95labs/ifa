@@ -508,13 +508,18 @@ func payloadF(idx int) (string, int) {
 // a real kind cluster without physical GPU hardware.
 //
 // gpu-attr:        static vLLM-compatible inference payload (no counter rates
-//                  needed — the kind test only asserts on gpu_attribution_scope
-//                  and gpu_utilization_percent from the telemetry endpoint).
+//
+//	needed — the kind test only asserts on gpu_attribution_scope
+//	and gpu_utilization_percent from the telemetry endpoint).
+//
 // gpu-dcgm-dual:   DCGM payload advertising two distinct GPUs:
-//                    GPU-TEST-AAAA — 95% utilisation (high, should trigger GPU rules)
-//                    GPU-TEST-BBBB — 5%  utilisation (idle)
+//
+//	GPU-TEST-AAAA — 95% utilisation (high, should trigger GPU rules)
+//	GPU-TEST-BBBB — 5%  utilisation (idle)
+//
 // gpu-dcgm-shared: DCGM payload advertising one GPU claimed by both workloads:
-//                    GPU-TEST-SHARED — 75% utilisation
+//
+//	GPU-TEST-SHARED — 75% utilisation
 //
 // All payloads are labelled as synthetic integration-test data and must never
 // be confused with captures from real GPU hardware.
