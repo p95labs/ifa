@@ -123,7 +123,11 @@ attributed to this workload:
 - `node_observation` — all devices on the node are aggregated (correct for
   dedicated GPU nodes; may include other workloads on shared nodes)
 - `exclusive_device` — only the device(s) assigned to this workload's pods,
-  matched by GPU UUID
+  matched by GPU UUID, **and** no other active workload is known to claim the
+  same UUID(s)
+- `shared_device` — UUID mapping is available but another active workload also
+  claims the same UUID (time-slicing or MPS sharing); GPU utilisation and
+  framebuffer metrics are withheld; GPU-dependent rules do not fire
 - `ambiguous` — UUID mapping returned devices not in the DCGM payload (stale
   after pod migration); GPU metrics are withheld
 - `unavailable` — `dcgm_url` not configured or endpoint unreachable
@@ -144,6 +148,13 @@ annotation automatically — GPU assignments are injected as container
 environment variables at runtime and are not visible via the Kubernetes API
 server. Set the annotation via a mutating admission webhook or by patching pods
 after the device plugin assigns GPUs.
+
+IFA detects sharing between workloads by scanning all pod annotations in the
+informer cache: when two different Deployments both annotate the same UUID,
+both receive `shared_device` scope and their GPU metrics are withheld. The
+detection is bounded by the informer's visibility — a namespace-scoped watcher
+cannot detect cross-namespace sharing. See [RUNTIMES.md](RUNTIMES.md) for
+further details and limitations.
 
 `deployment` is how replica counts are joined. Set it when the Deployment is
 named differently from the target.

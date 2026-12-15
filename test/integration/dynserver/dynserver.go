@@ -95,6 +95,14 @@ func New() *Server {
 			"d-nodcgm": {},
 			"e":        {},
 			"f":        {},
+			// GPU-attribution integration scenarios (Step 8C.1).
+			// These serve static payloads with no state transitions.
+			// gpu-attr:        minimal vLLM payload for the two attribution workloads
+			// gpu-dcgm-dual:   DCGM with two distinct GPUs (UUID-A 95%, UUID-B 5%)
+			// gpu-dcgm-shared: DCGM with one shared GPU (UUID-SHARED 75%)
+			"gpu-attr":        {},
+			"gpu-dcgm-dual":   {},
+			"gpu-dcgm-shared": {},
 		},
 	}
 	return s
@@ -203,16 +211,27 @@ func (s *Server) payload(id string, idx int) (string, int) {
 		return payloadE(idx), http.StatusOK
 	case "f":
 		return payloadF(idx)
+	case "gpu-attr":
+		return payloadGPUAttr(), http.StatusOK
+	case "gpu-dcgm-dual", "gpu-dcgm-shared":
+		// These scenarios exist for their DCGM payload only; the vLLM side
+		// is served via the gpu-attr scenario. Return 404 so the collector
+		// does not try to parse DCGM content as vLLM metrics.
+		return "", http.StatusNotFound
 	}
 	return "", http.StatusNotFound
 }
 
 // dcgmPayload returns the DCGM Prometheus text exposition for the given
-// scenario at the given state index. Only Scenario D has meaningful DCGM data;
-// other scenarios return an empty string (no GPUs found).
-func (s *Server) dcgmPayload(id string, idx int) string {
-	if id == "d-eff" {
-		return dcgmPayloadD(idx)
+// scenario at the given state index.
+func (s *Server) dcgmPayload(id string, _ int) string {
+	switch id {
+	case "d-eff":
+		return dcgmPayloadD(0)
+	case "gpu-dcgm-dual":
+		return dcgmPayloadGPUDual()
+	case "gpu-dcgm-shared":
+		return dcgmPayloadGPUShared()
 	}
 	return ""
 }
@@ -481,6 +500,69 @@ func payloadF(idx int) (string, int) {
 		800, 300, 20, 0, 0, 0,
 		300, 2000, 0,
 	), http.StatusOK
+}
+
+// ── Scenario GPU-attr: GPU attribution integration test ───────────────────────
+//
+// Step 8C.1 — validates per-workload GPU attribution correctness end-to-end in
+// a real kind cluster without physical GPU hardware.
+//
+// gpu-attr:        static vLLM-compatible inference payload (no counter rates
+//                  needed — the kind test only asserts on gpu_attribution_scope
+//                  and gpu_utilization_percent from the telemetry endpoint).
+// gpu-dcgm-dual:   DCGM payload advertising two distinct GPUs:
+//                    GPU-TEST-AAAA — 95% utilisation (high, should trigger GPU rules)
+//                    GPU-TEST-BBBB — 5%  utilisation (idle)
+// gpu-dcgm-shared: DCGM payload advertising one GPU claimed by both workloads:
+//                    GPU-TEST-SHARED — 75% utilisation
+//
+// All payloads are labelled as synthetic integration-test data and must never
+// be confused with captures from real GPU hardware.
+func payloadGPUAttr() string {
+	return vllmPayload("synthetic/gpu-attr", 2, 1, 0.20,
+		500, 200, 20, 0, 0, 0,
+		300, 2000, 0,
+	)
+}
+
+// dcgmPayloadGPUDual serves two synthetic NVIDIA GPUs with distinct UUIDs.
+// GPU-TEST-AAAA is at 95% utilisation; GPU-TEST-BBBB is at 5%.
+// A workload mapped to GPU-TEST-AAAA should report ~95% util;
+// a workload mapped to GPU-TEST-BBBB should report ~5% util.
+// Neither value should bleed into the other workload's telemetry.
+//
+// This payload does not reflect real GPU hardware. It is purely for
+// validating IFA's UUID-based device filtering logic.
+func dcgmPayloadGPUDual() string {
+	return `# HELP DCGM_FI_DEV_GPU_UTIL GPU utilization (%). Synthetic GPU attribution integration-test data.
+# TYPE DCGM_FI_DEV_GPU_UTIL gauge
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-TEST-AAAA",Hostname="gpu-attr-node"} 95
+DCGM_FI_DEV_GPU_UTIL{gpu="1",UUID="GPU-TEST-BBBB",Hostname="gpu-attr-node"} 5
+# HELP DCGM_FI_DEV_FB_USED Framebuffer memory used (MiB). Synthetic data.
+# TYPE DCGM_FI_DEV_FB_USED gauge
+DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-TEST-AAAA",Hostname="gpu-attr-node"} 19500
+DCGM_FI_DEV_FB_USED{gpu="1",UUID="GPU-TEST-BBBB",Hostname="gpu-attr-node"} 500
+# HELP DCGM_FI_DEV_FB_FREE Framebuffer memory free (MiB). Synthetic data.
+# TYPE DCGM_FI_DEV_FB_FREE gauge
+DCGM_FI_DEV_FB_FREE{gpu="0",UUID="GPU-TEST-AAAA",Hostname="gpu-attr-node"} 1500
+DCGM_FI_DEV_FB_FREE{gpu="1",UUID="GPU-TEST-BBBB",Hostname="gpu-attr-node"} 23500
+`
+}
+
+// dcgmPayloadGPUShared serves one synthetic GPU claimed by multiple workloads
+// (time-slicing simulation). Both workloads map to GPU-TEST-SHARED; IFA
+// should detect the sharing and emit shared_device scope for both.
+func dcgmPayloadGPUShared() string {
+	return `# HELP DCGM_FI_DEV_GPU_UTIL GPU utilization (%). Synthetic shared-GPU integration-test data.
+# TYPE DCGM_FI_DEV_GPU_UTIL gauge
+DCGM_FI_DEV_GPU_UTIL{gpu="0",UUID="GPU-TEST-SHARED",Hostname="gpu-attr-node"} 75
+# HELP DCGM_FI_DEV_FB_USED Framebuffer memory used (MiB). Synthetic data.
+# TYPE DCGM_FI_DEV_FB_USED gauge
+DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-TEST-SHARED",Hostname="gpu-attr-node"} 12000
+# HELP DCGM_FI_DEV_FB_FREE Framebuffer memory free (MiB). Synthetic data.
+# TYPE DCGM_FI_DEV_FB_FREE gauge
+DCGM_FI_DEV_FB_FREE{gpu="0",UUID="GPU-TEST-SHARED",Hostname="gpu-attr-node"} 12100
+`
 }
 
 // ── vLLM payload builder ──────────────────────────────────────────────────────

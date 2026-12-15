@@ -377,14 +377,45 @@ multi-GPU pod is what an operator needs to see; averaging hides it.
 
 **Attribution modes and `gpu_attribution_scope`.** A DCGM Exporter endpoint
 reports the GPUs on a *node*, not necessarily the GPUs belonging to one pod.
-IFA implements a conservative attribution policy with four outcomes:
+IFA implements a conservative attribution policy with five outcomes:
 
 | Scope | When | Behaviour |
 |---|---|---|
-| `exclusive_device` | GPU UUID mapping is available (via pod annotation `nvidia.com/gpu.uuids`) | Metrics are filtered to the workload's assigned device(s) only. Cross-workload contamination is eliminated. |
+| `exclusive_device` | GPU UUID mapping is available (via pod annotation `nvidia.com/gpu.uuids`) **and** no other active workload is known to claim the same UUID(s) | Metrics are filtered to the workload's assigned device(s) only. Cross-workload contamination is eliminated. |
+| `shared_device` | UUID mapping is available but the same UUID is also claimed by pods of a different active workload (time-slicing, MPS, or similar sharing) | GPU utilisation and framebuffer metrics are **withheld**. Device-wide measurements cannot be attributed exclusively to any single workload; reporting them as workload-specific figures would be misleading. GPU-dependent rules do not fire. |
 | `node_observation` | No UUID mapping available (standard deployment) | Max across all devices on the node. Correct for dedicated-GPU-node layouts. May include other workloads' activity on shared nodes. |
 | `ambiguous` | UUID mapping returned device(s) not present in the DCGM payload (stale mapping after pod migration, wrong endpoint) | GPU metrics are withheld. The workload's non-GPU telemetry is unaffected. |
 | `unavailable` | No `dcgm_url` configured or endpoint unreachable | GPU fields are `null`. |
+
+**Shared-GPU detection.** IFA checks for sharing by scanning all pod annotations
+in the informer cache. When two different active Deployments both have
+`nvidia.com/gpu.uuids` annotations pointing at the same GPU UUID, IFA detects
+the overlap and downgrades both to `shared_device`. The check is bounded by
+the informer's visibility scope:
+
+- With a namespace-scoped watcher, only pods in that namespace are visible.
+  Sharing that crosses namespace boundaries is not detected.
+- Two replicas of the *same* Deployment sharing a GPU are excluded from the
+  cross-workload scan; that scenario is an intra-deployment limitation and is
+  not separately flagged (see the DRA roadmap item).
+- A `false` result (no sharing detected) does **not** prove global hardware
+  exclusivity — it only means no overlap was visible in the cache at that
+  moment.
+
+**An `nvidia.com/gpu.uuids` annotation is a mapping hint, not proof of
+exclusive access.** It is populated by operators, mutating webhooks, or
+custom device-plugin configurations — not by the standard NVIDIA device plugin.
+IFA uses it as the best available evidence but requires no competing annotation
+before granting `exclusive_device` scope. Physical hardware exclusivity cannot
+be proven from the Kubernetes API alone without an additional trusted allocation
+source (such as DRA ResourceClaims — a planned future enhancement).
+
+**Time-sliced GPU metrics are device-level.** `DCGM_FI_DEV_GPU_UTIL` reports
+utilisation for the entire physical device. When a GPU is time-sliced among
+multiple processes, the number is not attributable to any single one of them.
+IFA reflects this by using `shared_device` and withholding the value rather
+than dividing it by the number of pods or labelling a device-wide figure as
+a per-workload measurement.
 
 **Node observation vs. per-pod attribution.** `node_observation` does **not**
 mean the measurement belongs exclusively to the workload. On a dedicated node

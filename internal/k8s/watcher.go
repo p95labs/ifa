@@ -359,6 +359,79 @@ func (w *Watcher) GPUDeviceUUIDs(namespace, name string) (uuids []string, ok boo
 //	nvidia.com/gpu.uuids: "GPU-aaaa...,GPU-bbbb..."
 const AnnotationGPUUUIDs = "nvidia.com/gpu.uuids"
 
+// IsGPUShared implements collector.GPUDeviceLookup.
+//
+// It returns true when any UUID in the given slice also appears in the
+// nvidia.com/gpu.uuids annotation of a running pod that belongs to a
+// DIFFERENT deployment from the one identified by (claimerNamespace,
+// claimerDeployment).
+//
+// The check uses the pod selector of claimerDeployment to identify its own
+// pods, so pods selected by that deployment are excluded before scanning for
+// UUID overlap. All other pods visible in the informer cache are considered
+// candidates for sharing.
+//
+// Limitations:
+//   - The check is bounded by the informer's visibility scope. When the watcher
+//     was created with a Namespace option, it only sees pods in that namespace;
+//     cross-namespace sharing from outside that namespace is invisible and
+//     returns false.
+//   - Intra-deployment time-slicing (all replicas of one deployment sharing a
+//     single physical GPU) is not detected here: those pods are excluded from
+//     the scan as belonging to the claimer.
+//   - A false return does not prove global hardware exclusivity; it only means
+//     no sharing was visible in the cache at the time of the call.
+func (w *Watcher) IsGPUShared(claimerNamespace, claimerDeployment string, uuids []string) bool {
+	if len(uuids) == 0 {
+		return false
+	}
+
+	// Build a UUID set for O(1) lookup.
+	uuidSet := make(map[string]bool, len(uuids))
+	for _, u := range uuids {
+		uuidSet[u] = true
+	}
+
+	// Resolve the claimer's pod selector so we can exclude its own pods.
+	d, err := w.deployments.Deployments(claimerNamespace).Get(claimerDeployment)
+	if err != nil || d.Spec.Selector == nil {
+		// Deployment unknown or has no selector — cannot determine what
+		// belongs to the claimer, so we cannot safely assert exclusivity.
+		// Return false (no sharing detected) rather than incorrectly blocking
+		// attribution; the caller already has a UUID mapping, so it proceeds
+		// with the best available evidence.
+		return false
+	}
+	claimerSel, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil {
+		return false
+	}
+
+	// List all pods in the informer's scope.
+	allPods, err := w.pods.List(labels.Everything())
+	if err != nil {
+		return false
+	}
+
+	for _, p := range allPods {
+		raw := p.Annotations[AnnotationGPUUUIDs]
+		if raw == "" {
+			continue
+		}
+		// Skip pods that belong to the requesting deployment.
+		if p.Namespace == claimerNamespace && claimerSel.Matches(labels.Set(p.Labels)) {
+			continue
+		}
+		// This pod belongs to a different workload. Check for UUID overlap.
+		for _, u := range splitComma(raw) {
+			if uuidSet[u] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // splitComma splits s on commas, trimming spaces around each element.
 func splitComma(s string) []string {
 	parts := strings.Split(s, ",")

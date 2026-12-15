@@ -153,15 +153,21 @@ omitted otherwise. Valid values:
 | Value | Meaning |
 |---|---|
 | `"node_observation"` | GPU metrics reflect all devices on the node. Correct for dedicated-GPU-node deployments; may include other workloads' activity on shared nodes. |
-| `"exclusive_device"` | GPU metrics were filtered to the device(s) exclusively assigned to this workload's pods, matched by GPU UUID. The figures reflect only those assigned devices. |
-| `"shared_device"` | The GPU device is shared with other pods (time-slicing, MPS). Device-level utilisation cannot be attributed to any single pod. |
-| `"ambiguous"` | Conflicting or contradictory attribution evidence was detected. GPU metrics are not used for diagnosis. |
+| `"exclusive_device"` | GPU metrics were filtered to the device(s) assigned to this workload's pods by GPU UUID, **and** no other active workload is known to claim the same UUID(s). The figures reflect only those assigned devices. |
+| `"shared_device"` | The GPU device is claimed by another active workload (time-slicing, MPS, or similar sharing). `gpu_utilization_percent` and `gpu_memory_used_percent` are **`null`** — device-wide measurements cannot be attributed exclusively to any single workload. GPU-dependent rules do not fire. |
+| `"ambiguous"` | Conflicting or contradictory attribution evidence was detected (e.g. a UUID mapping pointing to a device not present in the DCGM payload). GPU metrics are not used for diagnosis. |
 | `"unavailable"` | No DCGM endpoint configured or the endpoint was unreachable. GPU fields are `null`. |
 
 **Do not treat `"node_observation"` as proof that the measurement belongs
 exclusively to this workload.** On shared nodes it reflects aggregate node GPU
 activity. On dedicated nodes the distinction is irrelevant but the scope field
 makes the data provenance unambiguous for API consumers and dashboards.
+
+**Shared-GPU detection is best-effort.** `"exclusive_device"` scope means no
+competing annotation was visible in the informer cache at the time of the
+scrape; it does not prove physical hardware exclusivity. See
+[RUNTIMES.md](RUNTIMES.md) for the limitations of annotation-based sharing
+detection.
 
 **Units.** Latencies are milliseconds. Percentages are 0–100 — note that both
 vLLM's KV-cache metric and Triton's GPU-utilisation metric are fractions in

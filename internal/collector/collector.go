@@ -123,17 +123,28 @@ type WorkloadLookup interface {
 	Replicas(namespace, name string) (desired, ready, max int32, ok bool)
 }
 
-// GPUDeviceLookup supplies GPU device UUIDs exclusively assigned to pods of a
-// workload. The Kubernetes watcher may implement it; it is an interface so the
-// collector does not depend on client-go and can be tested without it.
+// GPUDeviceLookup supplies GPU device UUIDs claimed by pods of a workload and
+// reports whether those UUIDs appear to be exclusively owned. The Kubernetes
+// watcher implements it; it is an interface so the collector does not depend on
+// client-go and can be tested without it.
 //
 // GPUDeviceUUIDs returns nil, false when the mapping is unknown — either
 // because the watcher has not discovered the workload, the device plugin did
 // not set allocation annotations, or the cluster uses a mechanism IFA cannot
 // read without node-local access. The collector falls back to node-level
 // aggregation with ScopeNodeObservation in that case.
+//
+// IsGPUShared reports whether any UUID in the supplied slice is also annotated
+// on pods belonging to a different deployment within the informer cache's scope.
+// When true the caller must downgrade attribution from ScopeExclusiveDevice to
+// ScopeSharedDevice and withhold workload-specific GPU metrics.
+//
+// The check is best-effort: it is limited to pods visible in the cache.
+// A namespace-scoped watcher cannot detect cross-namespace sharing; a false
+// return does not guarantee global hardware exclusivity.
 type GPUDeviceLookup interface {
 	GPUDeviceUUIDs(namespace, deploymentName string) (uuids []string, ok bool)
+	IsGPUShared(claimerNamespace, claimerDeployment string, uuids []string) bool
 }
 
 // Options configures a Collector.
@@ -458,16 +469,23 @@ func (c *Collector) applyRates(snap *telemetry.Snapshot, t Target, counters map[
 //
 // Attribution policy (in priority order):
 //
-//  1. If a GPUDeviceLookup supplies UUIDs for the workload, only metrics from
-//     those devices are aggregated (ScopeExclusiveDevice). This is the most
-//     accurate measurement: it reflects exactly the GPUs the workload owns.
+//  1. If a GPUDeviceLookup supplies UUIDs for the workload and no sharing is
+//     detected, only metrics from those devices are aggregated
+//     (ScopeExclusiveDevice). This is the most accurate measurement: it
+//     reflects exactly the GPUs the workload owns.
 //
-//  2. If no UUID mapping is available, all devices in the payload are
+//  2. If a UUID mapping is available but the same UUID is also claimed by pods
+//     of another active workload, attribution is ScopeSharedDevice and GPU
+//     utilisation and framebuffer metrics are withheld. Reporting device-wide
+//     measurements as independently attributed per-workload figures would be
+//     misleading in a time-sliced or MPS environment.
+//
+//  3. If no UUID mapping is available, all devices in the payload are
 //     aggregated (ScopeNodeObservation). On a dedicated-GPU node this is
 //     correct. On a shared node it may include activity from other workloads;
 //     the scope field makes that visible to API consumers.
 //
-//  3. If the UUID mapping returns UUIDs but none match the payload, attribution
+//  4. If the UUID mapping returns UUIDs but none match the payload, attribution
 //     is ambiguous (ScopeAmbiguous) and GPU metrics are withheld — it is
 //     better to report nothing than to report unrelated device activity.
 //
@@ -526,6 +544,19 @@ func (c *Collector) applyGPU(ctx context.Context, snap *telemetry.Snapshot, t Ta
 					"workload", t.Key(), "uuids", uuids)
 				return
 			}
+			// Before claiming exclusive ownership, verify that none of the
+			// claimed UUIDs is also annotated on pods belonging to a different
+			// active workload. If sharing is detected the device-level metrics
+			// cannot be attributed to any single workload.
+			if c.opts.GPUDevices.IsGPUShared(t.Namespace, name, uuids) {
+				snap.GPUAttributionScope = telemetry.ScopeSharedDevice
+				c.warnOnce("dcgm:shared:"+t.Key(),
+					"GPU UUID is also claimed by another workload; device-level metrics "+
+						"cannot be attributed exclusively to this workload and are withheld",
+					"workload", t.Key(), "uuids", uuids)
+				return
+			}
+			c.clearWarn("dcgm:shared:"+t.Key(), "GPU sharing condition resolved", "workload", t.Key())
 			devices = filtered
 			scope = telemetry.ScopeExclusiveDevice
 			c.clearWarn("dcgm:ambiguous:"+t.Key(), "GPU UUID mapping recovered", "workload", t.Key())
