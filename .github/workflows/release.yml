@@ -4,27 +4,26 @@ on:
   push:
     tags: ["v*"]
 
-# Default to least-privilege. The sign job overrides id-token: write for
-# itself only — no other job can request an OIDC token.
-permissions:
-  contents: write
-  packages: write
+permissions: {}
+
+env:
+  GOTOOLCHAIN: local
 
 jobs:
   binaries:
     name: Binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      # Kept in step with ci.yml's GO_VERSION: the released binaries embed the
-      # standard library they were built with, so this is what determines
-      # whether a published artifact carries a known net/http or crypto/tls fix.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.27"
+          go-version-file: go.mod
 
       # Cross-compiled by hand rather than with a release framework: two
       # binaries and four platforms do not need one, and a tool that is not
@@ -40,12 +39,13 @@ jobs:
                 -trimpath -ldflags "-s -w -X main.version=${version}" \
                 -o "dist/${cmd}" "./cmd/${cmd}"
             done
+            sh scripts/check-go-version.sh dist/control-plane dist/ifa
             tar -czf "dist/ifa_${version}_${os}_${arch}.tar.gz" -C dist control-plane ifa
             rm dist/control-plane dist/ifa
           done
           ( cd dist && sha256sum ./*.tar.gz > SHA256SUMS )
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: dist/*
           generate_release_notes: true
@@ -53,24 +53,28 @@ jobs:
   image:
     name: Container image
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     # Expose the immutable digest so the sign job can reference it without
     # relying on mutable tags.
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       image: ghcr.io/${{ github.repository }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - uses: docker/metadata-action@v6
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -78,7 +82,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         id: build
         with:
           context: .
@@ -102,23 +106,36 @@ jobs:
     # id-token: write is needed only for Cosign keyless OIDC signing.
     # It is scoped to this job alone; no other job can request an OIDC token.
     # packages: write is needed to push the signature and SBOM attestation.
+    # contents: write is needed to attach the SBOM to the GitHub release.
     permissions:
+      contents: write
       id-token: write
       packages: write
     env:
       IMAGE_REF: ${{ needs.image.outputs.image }}@${{ needs.image.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: docker/login-action@v4
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      # Upstream's v3.1.7 binary embeds Go 1.27.3, which predates the
+      # standard-library fixes in the toolchain pinned in go.mod.
+      - name: Build Cosign with the pinned Go toolchain
+        run: |
+          export GOBIN="${RUNNER_TEMP}/ifa-release-tools"
+          go install github.com/sigstore/cosign/v3/cmd/cosign@v3.1.7
+          sh scripts/check-go-version.sh "${GOBIN}/cosign"
+          echo "${GOBIN}" >> "${GITHUB_PATH}"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Install Cosign. Keyless signing uses a short-lived GitHub OIDC
-      # certificate — no private key is stored anywhere.
-      - uses: sigstore/cosign-installer@v3.8.2
 
       # Sign the immutable digest. The signature is pushed to the OCI registry
       # alongside the image and references the digest, not a mutable tag.
@@ -133,13 +150,14 @@ jobs:
       # Generate a Syft SBOM in SPDX JSON format for the published image.
       # The SBOM is produced from the actual registry image so it reflects
       # every layer that was pushed, not only the build context.
-      - uses: anchore/sbom-action@v0.18.0
-        id: sbom
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
+          syft-version: v1.58.0
           image: ${{ env.IMAGE_REF }}
           format: spdx-json
           output-file: sbom.spdx.json
           upload-artifact: false
+          upload-release-assets: false
 
       # Attest the SBOM to the image so it can be retrieved with:
       #   cosign verify-attestation --type spdxjson \
@@ -169,8 +187,8 @@ jobs:
       - name: Log signing identity
         run: |
           cosign verify \
-            --certificate-identity-regexp \
-              "https://github.com/${{ github.repository }}/.github/workflows/release.yml" \
+            --certificate-identity \
+              "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer \
               "https://token.actions.githubusercontent.com" \
             "${IMAGE_REF}" \

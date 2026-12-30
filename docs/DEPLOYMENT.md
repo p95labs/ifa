@@ -521,7 +521,8 @@ Images published from `v0.3.0` onwards are signed by digest using Sigstore
 Cosign keyless OIDC. A Syft-generated SPDX JSON SBOM is attested to each image.
 Images before `v0.3.0` carry no signature.
 
-**Prerequisites:** `cosign` — see https://docs.sigstore.dev/cosign/system_config/installation/
+**Prerequisites:** Cosign 3.1.7 or later — see
+https://docs.sigstore.dev/cosign/system_config/installation/
 
 **Verify signature:**
 
