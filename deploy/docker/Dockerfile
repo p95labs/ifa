@@ -4,10 +4,9 @@
 # and having it in the image means `kubectl exec` is not the only way to inspect
 # a running instance from inside the cluster.
 
-# Tracks the latest 1.27 patch rather than the go.mod floor (1.26): the binary
-# shipped in this image embeds the standard library it was built with, so a
-# toolchain patch is the only way to carry a net/http or crypto/tls fix.
-FROM golang:1.27-alpine AS build
+# Keep the builder on the exact Go patch in go.mod.
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+ENV GOTOOLCHAIN=local
 
 # git is needed for the VCS stamps the toolchain embeds, which is where the
 # build's commit hash in /api/v1/healthz comes from.
@@ -23,17 +22,16 @@ RUN go mod download
 COPY . .
 
 ARG VERSION=dev
-RUN CGO_ENABLED=0 GOOS=linux go build \
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build \
         -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-        -o /out/control-plane ./cmd/control-plane && \
-    CGO_ENABLED=0 GOOS=linux go build \
-        -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-        -o /out/ifa ./cmd/ifa
+        -o /out/ ./cmd/control-plane ./cmd/ifa && \
+    sh scripts/check-go-version.sh /out/control-plane /out/ifa
 
 # distroless static: no shell, no package manager, and nothing to exec into.
 # :nonroot runs as uid 65532, which matches the securityContext in the Helm
 # chart — a mismatch there is the usual cause of a CreateContainerConfigError.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="ifa" \

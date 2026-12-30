@@ -8,6 +8,8 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+GO_VERSION := $(shell awk '$$1 == "go" { print $$2; exit }' go.mod)
+export GOTOOLCHAIN ?= go$(GO_VERSION)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 GO_PACKAGES := ./...
 BIN := bin
@@ -25,6 +27,7 @@ build: ## Build the control plane and the ifa CLI into ./bin
 	@mkdir -p $(BIN)
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/control-plane ./cmd/control-plane
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/ifa ./cmd/ifa
+	sh scripts/check-go-version.sh $(BIN)/control-plane $(BIN)/ifa
 
 .PHONY: demo
 demo: build ## Run the control plane against a simulated inference fleet

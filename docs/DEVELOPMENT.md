@@ -2,8 +2,11 @@
 
 ## Prerequisites
 
-Go 1.25 or newer. That is the whole list for building, testing and running the
-demo. Helm and Docker are needed only for the chart and image targets.
+A Go installation that supports toolchain selection. `make` defaults to the
+exact Go patch version in `go.mod`. CI and release builds select the same
+version, and both Docker builders pin its image digest. `make build` verifies
+the Go version embedded in both output binaries. Helm and Docker are needed
+only for the chart and image targets.
 
 ## The loop
 
