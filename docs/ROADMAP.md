@@ -45,6 +45,32 @@ CPU-backed server running Triton 25.12. The DCGM adapter has been validated
 against a DCGM-compatible exporter on the same L4. The kind integration test runs
 end to end in CI against a real cluster and is a required branch-protection check.
 
+## Security and dependency clearance (2026-12-30)
+
+- pgx is at `v5.14.1`, which includes the `v5.14.0` security fixes and the
+  follow-up simple-protocol fix. The TimescaleDB 2.14.2 / PostgreSQL 16.2
+  integration passed locally, including write persistence, outage recovery,
+  and Helm Secret wiring. Deployments using `sslmode=verify-ca` without an
+  explicit root certificate now need a matching server hostname. PostgreSQL 14
+  is no longer supported upstream by pgx.
+- `k8s.io/api`, `k8s.io/apimachinery`, and `k8s.io/client-go` share `v0.37.4`.
+  IFA's read-only Kubernetes access and chart permissions are unchanged.
+- CI, release binaries, and container builds target Go `1.27.5`. Local Linux
+  AMD64 and ARM64 builds of `ifa` and `control-plane` report `go1.27.5` in
+  their binary metadata. The rebuilt containers use digest-pinned Debian 13
+  distroless images. Trivy found no vulnerabilities in the rebuilt production
+  or dynamic-scrape test images on either Linux architecture.
+- GitHub Actions are pinned to commit SHAs. Release jobs have separate token
+  permissions; signing builds Cosign `v3.1.7` with the pinned Go toolchain, and
+  SBOM generation uses Anchore SBOM Action `v0.24.4` with Syft `v1.58.0`. The
+  upstream Syft binary still generates two binary-scan findings in its
+  `golang.org/x/net` dependency (GO-2026-7051 and GO-2026-7052). These are
+  release-tool findings, not findings in the IFA images; reachability in the
+  release workflow was not established.
+
+Release signing and SBOM publication run only on a version tag and have not
+been validated on GitHub. The published `v0.2.0-alpha.1` artifacts are unchanged.
+
 ## Next, in order
 
 ### Done: live vLLM validation (CPU backend)
