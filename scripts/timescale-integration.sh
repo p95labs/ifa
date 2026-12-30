@@ -9,7 +9,7 @@
 #
 # Requirements:
 #   • Docker (any recent version with the `docker` CLI on PATH)
-#   • Go (same version as CI, see GO_VERSION in .github/workflows/ci.yml)
+#   • Go (the version in go.mod)
 #
 # The TimescaleDB image used is timescale/timescaledb:2.14.2-pg16, the same
 # version as in CI. Pin it to reproduce a specific result:
@@ -58,7 +58,7 @@ docker run -d \
   -e "POSTGRES_DB=${DB_NAME}" \
   -e "POSTGRES_USER=${DB_USER}" \
   -e "POSTGRES_PASSWORD=${DB_PASS}" \
-  -p "${DB_PORT}:5432" \
+  -p "127.0.0.1:${DB_PORT}:5432" \
   "${TSDB_IMAGE}" >/dev/null
 
 DSN="postgres://${DB_USER}:${DB_PASS}@127.0.0.1:${DB_PORT}/${DB_NAME}?sslmode=disable"
@@ -69,7 +69,7 @@ log "waiting for TimescaleDB to accept connections …"
 READY=0
 for _ in $(seq 1 30); do
   if docker exec "${CONTAINER_NAME}" \
-       pg_isready -U "${DB_USER}" -d "${DB_NAME}" >/dev/null 2>&1; then
+       pg_isready -h 127.0.0.1 -U "${DB_USER}" -d "${DB_NAME}" >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -123,7 +123,7 @@ log "verifying Helm ConfigMap does not contain DSN when database.existingSecret 
 CONFIGMAP=$(helm template ifa "${REPO_ROOT}/deploy/helm/ifa" \
   --set database.existingSecret=ifa-db \
   --set config.database.enabled=true \
-  | grep -A9999 'kind: ConfigMap' | head -60)
+  | awk '/^---$/ { found = 0 } /^kind: ConfigMap$/ { found = 1 } found')
 
 # The key `dsn:` is expected with an empty value (""). A real credential would
 # start with postgres:// or look like a URI. Check for a non-empty DSN value
@@ -146,7 +146,7 @@ log "  ✓ ConfigMap database.dsn is empty (credential injected via Secret)"
 DEPLOYMENT=$(helm template ifa "${REPO_ROOT}/deploy/helm/ifa" \
   --set database.existingSecret=ifa-db \
   --set config.database.enabled=true \
-  | grep -A9999 'kind: Deployment')
+  | awk '/^---$/ { found = 0 } /^kind: Deployment$/ { found = 1 } found')
 
 if ! echo "${DEPLOYMENT}" | grep -q "secretKeyRef"; then
   fail "Deployment does not use secretKeyRef for database DSN"

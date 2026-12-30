@@ -68,7 +68,7 @@ WORKDIR /www
 EXPOSE 9090
 CMD ["httpd", "-f", "-p", "9090", "-h", "/www"]
 EOF
-docker build --platform linux/amd64 -t "${BUSYBOX_IMAGE}" "${FIXTURE_DIR}"
+docker buildx build --load -t "${BUSYBOX_IMAGE}" "${FIXTURE_DIR}"
 
 # ── Load images into kind ──────────────────────────────────────────────────────
 log "Loading images into kind"

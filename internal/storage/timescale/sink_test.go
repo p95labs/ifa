@@ -63,6 +63,7 @@ func TestWritesReachTheBackend(t *testing.T) {
 		t.Fatal("writes did not reach the backend")
 	}
 
+	s.Close()
 	written, failed, dropped := s.Stats()
 	if written != 3 || failed != 0 || dropped != 0 {
 		t.Errorf("stats = written %d, failed %d, dropped %d; want 3/0/0", written, failed, dropped)
